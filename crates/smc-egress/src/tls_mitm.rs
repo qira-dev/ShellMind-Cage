@@ -1,0 +1,216 @@
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use smc_core::{Result, SmcError};
+use std::collections::HashMap;
+use std::fs;
+use std::io::BufReader;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Local opt-in ECDSA P-256 Root CA for HTTPS CONNECT phantom-token swapping
+/// and bidirectional secret leak redaction.
+pub struct LocalMitmCa {
+    ca_cert_pem: String,
+    ca_cert_path: Option<PathBuf>,
+    ca_cert: Certificate,
+    ca_key: KeyPair,
+    leaf_cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+impl LocalMitmCa {
+    /// Load an existing Root CA from `dir/ca-cert.pem` + `dir/ca-key.pem`,
+    /// or generate a fresh ECDSA P-256 CA with `0700`/`0600` Unix permissions.
+    pub fn load_or_create(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        set_dir_0700(dir);
+        let cert_path = dir.join("ca-cert.pem");
+        let key_path = dir.join("ca-key.pem");
+
+        if cert_path.exists() && key_path.exists() {
+            let cert_pem = fs::read_to_string(&cert_path)?;
+            let key_pem = fs::read_to_string(&key_path)?;
+            let ca_key = KeyPair::from_pem(&key_pem)
+                .map_err(|e| SmcError::Runtime(format!("invalid CA key PEM: {e}")))?;
+            let params = CertificateParams::from_ca_cert_pem(&cert_pem)
+                .map_err(|e| SmcError::Runtime(format!("invalid CA cert PEM: {e}")))?;
+            let ca_cert = params
+                .self_signed(&ca_key)
+                .map_err(|e| SmcError::Runtime(format!("CA rebuild failed: {e}")))?;
+            return Ok(Self {
+                ca_cert_pem: cert_pem,
+                ca_cert_path: Some(cert_path),
+                ca_cert,
+                ca_key,
+                leaf_cache: Mutex::new(HashMap::new()),
+            });
+        }
+
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "ShellMind Cage Local Root CA");
+        dn.push(DnType::OrganizationName, "ShellMind Cage");
+        params.distinguished_name = dn;
+
+        let ca_key =
+            KeyPair::generate().map_err(|e| SmcError::Runtime(format!("CA keygen failed: {e}")))?;
+        let ca_cert = params
+            .self_signed(&ca_key)
+            .map_err(|e| SmcError::Runtime(format!("CA self-sign failed: {e}")))?;
+
+        let cert_pem = ca_cert.pem();
+        let key_pem = ca_key.serialize_pem();
+        fs::write(&cert_path, &cert_pem)?;
+        fs::write(&key_path, &key_pem)?;
+        set_file_0600(&key_path);
+
+        Ok(Self {
+            ca_cert_pem: cert_pem,
+            ca_cert_path: Some(cert_path),
+            ca_cert,
+            ca_key,
+            leaf_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    #[must_use]
+    pub fn ca_cert_path(&self) -> Option<&Path> {
+        self.ca_cert_path.as_deref()
+    }
+
+    /// Build or fetch a cached `rustls::ServerConfig` for `host` with ALPN pinned to `http/1.1`
+    /// and proper IP-vs-DNS SAN selection.
+    pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        let key_name = host.trim().to_ascii_lowercase();
+        if let Ok(cache) = self.leaf_cache.lock() {
+            if let Some(cfg) = cache.get(&key_name) {
+                return Ok(Arc::clone(cfg));
+            }
+        }
+
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, &key_name);
+        params.distinguished_name = dn;
+
+        if let Ok(ip) = key_name.parse::<IpAddr>() {
+            params.subject_alt_names = vec![SanType::IpAddress(ip)];
+        } else {
+            let ia5 = key_name
+                .clone()
+                .try_into()
+                .map_err(|e| SmcError::Runtime(format!("invalid DNS SAN '{key_name}': {e}")))?;
+            params.subject_alt_names = vec![SanType::DnsName(ia5)];
+        }
+
+        let leaf_key = KeyPair::generate()
+            .map_err(|e| SmcError::Runtime(format!("leaf keygen failed: {e}")))?;
+        let leaf_cert = params
+            .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
+            .map_err(|e| SmcError::Runtime(format!("leaf sign failed: {e}")))?;
+
+        let cert_chain = vec![
+            CertificateDer::from(leaf_cert.der().to_vec()),
+            CertificateDer::from(self.ca_cert.der().to_vec()),
+        ];
+
+        let key_pem = leaf_key.serialize_pem();
+        let priv_key: PrivateKeyDer<'static> =
+            rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_bytes()))
+                .map_err(|e| SmcError::Runtime(format!("leaf PEM parse failed: {e}")))?
+                .ok_or_else(|| SmcError::Runtime("no private key in leaf PEM".into()))?;
+
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&priv_key)
+            .map_err(|e| SmcError::Runtime(format!("ring signing key failed: {e}")))?;
+        let certified = Arc::new(CertifiedKey::new(cert_chain, signing_key));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| SmcError::Runtime(format!("rustls protocol config failed: {e}")))?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertResolver(certified)));
+
+        // Pin ALPN to http/1.1 so clients never negotiate binary h2 frames against our HTTP/1.1 parser
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let arc_cfg = Arc::new(server_cfg);
+
+        if let Ok(mut cache) = self.leaf_cache.lock() {
+            cache.insert(key_name, Arc::clone(&arc_cfg));
+        }
+        Ok(arc_cfg)
+    }
+
+    /// Build an upstream `rustls::ClientConfig` validating against OS native roots
+    /// (plus any optional extra test CA PEM) with ALPN pinned to `http/1.1`.
+    pub fn upstream_client_config(extra_ca_pem: Option<&str>) -> Result<Arc<ClientConfig>> {
+        let mut roots = RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        if let Some(pem) = extra_ca_pem {
+            let mut reader = BufReader::new(pem.as_bytes());
+            for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                let _ = roots.add(cert);
+            }
+        }
+
+        let mut cfg = ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| SmcError::Runtime(format!("rustls client protocol config failed: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(cfg))
+    }
+
+    pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
+        ServerName::try_from(host.to_string())
+            .map_err(|e| SmcError::Runtime(format!("invalid TLS server name '{host}': {e}")))
+    }
+}
+
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[derive(Debug)]
+struct SingleCertResolver(Arc<CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for SingleCertResolver {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+#[cfg(unix)]
+fn set_dir_0700(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_dir_0700(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_file_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_file_0600(_path: &Path) {}

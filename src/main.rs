@@ -5,21 +5,24 @@ use serde_json::json;
 use smc_audit::{AuditEventKind, AuditReceipt, MerkleAuditLog};
 use smc_canary::CanaryTrap;
 use smc_core::{
-    probe_host_capabilities, FreezeBackend, Result, SmcError, SmcPaths, SnapshotBackend,
-    SnapshotId, SpawnSpec, EXIT_OK,
+    probe_host_capabilities, CagedChild, FreezeBackend, Result, SandboxBackend, SmcError, SmcPaths,
+    SnapshotBackend, SnapshotId, SpawnSpec, EXIT_OK,
 };
-use smc_egress::EncryptedVault;
-use smc_freeze::NativeFreezer;
+use smc_egress::{EgressProxy, EncryptedVault, LocalMitmCa, PhantomRegistry, ProxyConfig};
+use smc_freeze::{NativeFreezer, WakeProxy, WakeProxyConfig};
 use smc_governor::SessionGovernor;
 use smc_mcp_guard::McpFirewall;
 use smc_policy::{CagePolicy, PolicyPreset};
 use smc_sandbox::NativeSandbox;
 use smc_timetravel::{SessionPlayer, TimeTravelStore};
-use smc_tui::{render_snapshot_text, run_sentinel_tui, KillSwitch, SessionRegistry};
+use smc_tui::{render_snapshot_text, run_sentinel_tui, ActiveSession, KillSwitch, SessionRegistry};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -134,6 +137,15 @@ enum Commands {
         canary: bool,
         #[arg(long)]
         audit: Option<PathBuf>,
+        /// Custom encrypted vault file path for phantom-token injection
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        /// Disable the auto-started local EgressProxy & MITM CA injection
+        #[arg(long)]
+        no_proxy: bool,
+        /// Permit the local EgressProxy to forward to loopback (127.0.0.1 / ::1) upstreams
+        #[arg(long)]
+        allow_loopback_proxy: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -146,6 +158,18 @@ enum Commands {
         preset: PresetArg,
         #[arg(short, long)]
         workspace: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint: bool,
+        #[arg(long)]
+        canary: bool,
+        #[arg(long)]
+        audit: Option<PathBuf>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        no_proxy: bool,
+        #[arg(long)]
+        allow_loopback_proxy: bool,
         /// Print resolved wrapper plan without executing the agent binary
         #[arg(long)]
         dry_run: bool,
@@ -168,6 +192,12 @@ enum Commands {
         all: bool,
     },
 
+    /// Manage the local ECDSA P-256 Root CA used for HTTPS phantom-token MITM
+    Ca {
+        #[command(subcommand)]
+        action: CaAction,
+    },
+
     /// Manage the Argon2id + XChaCha20-Poly1305 encrypted credential vault
     Vault {
         #[command(subcommand)]
@@ -186,7 +216,7 @@ enum Commands {
         action: GovernorAction,
     },
 
-    /// Freeze, wake, or inspect idle local services and background agents
+    /// Freeze, wake, proxy, or inspect idle local services and background agents
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -234,6 +264,15 @@ enum PolicyAction {
     Check {
         #[arg(short, long, default_value = "cage.toml")]
         file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CaAction {
+    /// Export the local ShellMind Cage Root CA PEM certificate
+    Export {
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -289,9 +328,28 @@ enum GovernorAction {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
-    Freeze { pid: u32 },
-    Wake { pid: u32 },
-    Status { pid: u32 },
+    Freeze {
+        pid: u32,
+    },
+    Wake {
+        pid: u32,
+    },
+    Status {
+        pid: u32,
+    },
+    /// Run an auto-freeze & instant wake-on-traffic TCP proxy in front of a local service
+    Proxy {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        pid: u32,
+        #[arg(long, default_value_t = 300)]
+        idle_after: u64,
+        #[arg(long, default_value_t = 2000)]
+        wake_timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -306,6 +364,20 @@ enum AuditAction {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+}
+
+struct CagedRunOpts {
+    agent_label: String,
+    program: PathBuf,
+    args: Vec<String>,
+    workspace: PathBuf,
+    policy: CagePolicy,
+    checkpoint: bool,
+    canary: bool,
+    audit: Option<PathBuf>,
+    vault_path: Option<PathBuf>,
+    no_proxy: bool,
+    allow_loopback_proxy: bool,
 }
 
 fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Result<CagePolicy> {
@@ -337,6 +409,238 @@ fn vault_passphrase() -> Result<String> {
     std::env::var("SMC_VAULT_PASSPHRASE").map_err(|_| {
         SmcError::Policy("SMC_VAULT_PASSPHRASE environment variable must be set".into())
     })
+}
+
+fn unix_ms_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
+    let paths = SmcPaths::discover()?;
+    let mut audit_log = opts.audit.as_ref().map(|_| {
+        let mut l = MerkleAuditLog::new(
+            format!("run-{}", std::process::id()),
+            opts.policy.audit.sign_ed25519,
+        );
+        l.append(
+            AuditEventKind::SessionStart,
+            format!("Caged run started in {}", opts.workspace.display()),
+            json!({
+                "agent": opts.agent_label,
+                "preset": format!("{:?}", opts.policy.meta.preset),
+            }),
+        );
+        l
+    });
+
+    if opts.checkpoint {
+        let store = TimeTravelStore::open(&opts.workspace)?;
+        let snap = store.snapshot(
+            &opts.workspace,
+            &format!("pre-run:{}", opts.program.display()),
+        )?;
+        let _ = store.prune(opts.policy.timetravel.max_snapshots);
+        eprintln!("[smc] checkpoint saved: {}", snap.0);
+    }
+
+    let trap = if opts.canary {
+        Some(CanaryTrap::plant(&opts.workspace, &opts.policy.canary)?)
+    } else {
+        None
+    };
+    let canary_tokens: Vec<String> = trap
+        .as_ref()
+        .map(|t| t.tokens().into_iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+
+    // Load encrypted vault bindings into PhantomRegistry when enabled and passphrase is present
+    let phantom_registry = PhantomRegistry::new();
+    if opts.policy.vault.enabled && !opts.policy.vault.bindings.is_empty() {
+        if let Ok(pass) = std::env::var("SMC_VAULT_PASSPHRASE") {
+            let vpath = resolve_vault_path(opts.vault_path)?;
+            if vpath.exists() {
+                let vault = EncryptedVault::load(&vpath, &pass)?;
+                for b in &opts.policy.vault.bindings {
+                    if let Some(real) = vault.get(&b.secret) {
+                        phantom_registry.register(
+                            &b.env,
+                            &b.secret,
+                            real,
+                            &b.allow_host,
+                            &b.path_prefix,
+                            b.methods.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let sandbox = Arc::new(NativeSandbox::from_policy(
+        &opts.policy,
+        Some(&opts.workspace),
+    ));
+    let live_child: Arc<Mutex<Option<CagedChild>>> = Arc::new(Mutex::new(None));
+    let tripwire_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let mut child_env: BTreeMap<String, String> = phantom_registry.child_env_map();
+    let mut proxy_handle = None;
+
+    if !opts.no_proxy {
+        let ca_dir = paths.config_dir.join("ca");
+        let mitm_ca = Arc::new(LocalMitmCa::load_or_create(&ca_dir)?);
+
+        let kill_sandbox = Arc::clone(&sandbox);
+        let kill_child = Arc::clone(&live_child);
+        let kill_reason = Arc::clone(&tripwire_reason);
+        let on_tripwire: smc_egress::TripwireCallback = Arc::new(move |reason: String| {
+            eprintln!("[smc] CANARY TRIPWIRE TRIGGERED: {reason} — terminating process tree");
+            if let Ok(mut guard) = kill_reason.lock() {
+                if guard.is_none() {
+                    *guard = Some(reason);
+                }
+            }
+            if let Ok(guard) = kill_child.lock() {
+                if let Some(ref child) = *guard {
+                    let _ = kill_sandbox.kill_tree(child);
+                }
+            }
+        });
+
+        let proxy_cfg = ProxyConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allow_loopback_upstream: opts.allow_loopback_proxy,
+            redact_responses: opts.policy.vault.redact_responses,
+            mitm_ca: Some(Arc::clone(&mitm_ca)),
+            extra_upstream_ca_pem: None,
+            canary_tokens,
+            on_tripwire: Some(on_tripwire),
+        };
+        let handle = EgressProxy::start(proxy_cfg, opts.policy.clone(), phantom_registry.clone())?;
+        let proxy_url = format!("http://{}", handle.local_addr());
+        child_env.insert("HTTP_PROXY".into(), proxy_url.clone());
+        child_env.insert("HTTPS_PROXY".into(), proxy_url.clone());
+        child_env.insert("ALL_PROXY".into(), proxy_url.clone());
+        child_env.insert("http_proxy".into(), proxy_url.clone());
+        child_env.insert("https_proxy".into(), proxy_url);
+
+        if let Some(ca_path) = mitm_ca.ca_cert_path() {
+            let ca_str = ca_path.to_string_lossy().into_owned();
+            child_env.insert("SSL_CERT_FILE".into(), ca_str.clone());
+            child_env.insert("NODE_EXTRA_CA_CERTS".into(), ca_str.clone());
+            child_env.insert("REQUESTS_CA_BUNDLE".into(), ca_str.clone());
+            child_env.insert("CURL_CA_BUNDLE".into(), ca_str);
+        }
+        proxy_handle = Some(handle);
+    }
+
+    let spec = SpawnSpec {
+        program: opts.program.clone(),
+        args: opts.args.clone(),
+        workspace: opts.workspace.clone(),
+        env: child_env,
+        max_memory_mb: Some(opts.policy.sandbox.max_memory_mb),
+        max_pids: Some(opts.policy.sandbox.max_pids),
+    };
+
+    let mut proc = sandbox.spawn_process(&spec)?;
+    let session_id = proc.session_id().to_string();
+    let child_pid = proc.pid();
+    if let Ok(mut guard) = live_child.lock() {
+        *guard = Some(proc.caged_child());
+    }
+
+    // Close the microsecond race window if canary already tripped during startup
+    if proxy_handle
+        .as_ref()
+        .map(|h| h.canary_tripped())
+        .unwrap_or(false)
+    {
+        let _ = proc.kill_tree();
+    }
+
+    let session_registry = SessionRegistry::default_store().ok();
+    if let Some(ref reg) = session_registry {
+        let _ = reg.register(ActiveSession {
+            session_id: session_id.clone(),
+            agent_name: opts.agent_label.clone(),
+            pid: child_pid,
+            workspace: opts.workspace.clone(),
+            preset: format!("{:?}", opts.policy.meta.preset),
+            started_unix_ms: unix_ms_now(),
+        });
+    }
+
+    let status_res = proc.wait();
+
+    if let Some(ref reg) = session_registry {
+        let _ = reg.unregister(&session_id);
+    }
+
+    let proxy_tripped = proxy_handle
+        .as_ref()
+        .map(|h| h.canary_tripped())
+        .unwrap_or(false);
+    if let Some(mut handle) = proxy_handle {
+        handle.stop();
+    }
+    phantom_registry.revoke_all();
+
+    let status = status_res?;
+    let exit_code = status.code().unwrap_or(1);
+
+    if let Some(ref mut l) = audit_log {
+        l.append(
+            AuditEventKind::CommandExec,
+            format!("Executed {}", opts.program.display()),
+            json!({"args": &opts.args, "exit_code": exit_code, "pid": child_pid}),
+        );
+    }
+
+    let mut canary_err = None;
+    if proxy_tripped {
+        let detail = tripwire_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "canary token detected in live outbound egress".into());
+        if let Some(ref mut l) = audit_log {
+            l.append(
+                AuditEventKind::CanaryTrigger,
+                detail.clone(),
+                json!({"source": "egress_proxy"}),
+            );
+        }
+        canary_err = Some(SmcError::CanaryTriggered(detail));
+    } else if let Some(t) = &trap {
+        if let Some(alert) = t.check_integrity() {
+            if let Some(ref mut l) = audit_log {
+                l.append(
+                    AuditEventKind::CanaryTrigger,
+                    alert.detail.clone(),
+                    json!({"decoy": alert.decoy_file}),
+                );
+            }
+            canary_err = Some(SmcError::CanaryTriggered(alert.detail));
+        }
+    }
+
+    if let (Some(path), Some(mut l)) = (opts.audit, audit_log) {
+        l.append(
+            AuditEventKind::SessionEnd,
+            "Caged run finished",
+            json!({"exit_code": exit_code}),
+        );
+        l.save(&path)?;
+    }
+
+    if let Some(err) = canary_err {
+        return Err(err);
+    }
+    Ok(exit_code)
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -416,85 +720,37 @@ fn run(cli: Cli) -> Result<i32> {
             checkpoint,
             canary,
             audit,
+            vault,
+            no_proxy,
+            allow_loopback_proxy,
             cmd,
         } => {
             let effective = load_effective_policy(policy.as_ref(), preset)?;
             let ws = resolve_workspace(workspace)?;
-            let mut audit_log = audit.as_ref().map(|_| {
-                let mut l = MerkleAuditLog::new(
-                    format!("run-{}", std::process::id()),
-                    effective.audit.sign_ed25519,
-                );
-                l.append(
-                    AuditEventKind::SessionStart,
-                    format!("Caged run started in {}", ws.display()),
-                    json!({"preset": format!("{:?}", effective.meta.preset)}),
-                );
-                l
-            });
-            if checkpoint {
-                let store = TimeTravelStore::open(&ws)?;
-                let snap = store.snapshot(&ws, &format!("pre-run:{}", cmd[0]))?;
-                let _ = store.prune(effective.timetravel.max_snapshots);
-                eprintln!("[smc] checkpoint saved: {}", snap.0);
-            }
-            let trap = if canary {
-                Some(CanaryTrap::plant(&ws, &effective.canary)?)
-            } else {
-                None
-            };
-            let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
-            let spec = SpawnSpec {
+            execute_caged_session(CagedRunOpts {
+                agent_label: cmd[0].clone(),
                 program: PathBuf::from(&cmd[0]),
                 args: cmd[1..].to_vec(),
                 workspace: ws,
-                env: BTreeMap::new(),
-                max_memory_mb: Some(effective.sandbox.max_memory_mb),
-                max_pids: Some(effective.sandbox.max_pids),
-            };
-            let status = sandbox.run_and_wait(&spec)?;
-            let exit_code = status.code().unwrap_or(1);
-
-            if let Some(ref mut l) = audit_log {
-                l.append(
-                    AuditEventKind::CommandExec,
-                    format!("Executed {}", cmd[0]),
-                    json!({"args": &cmd[1..], "exit_code": exit_code}),
-                );
-            }
-
-            let mut canary_err = None;
-            if let Some(t) = &trap {
-                if let Some(alert) = t.check_integrity() {
-                    if let Some(ref mut l) = audit_log {
-                        l.append(
-                            AuditEventKind::CanaryTrigger,
-                            alert.detail.clone(),
-                            json!({"decoy": alert.decoy_file}),
-                        );
-                    }
-                    canary_err = Some(SmcError::CanaryTriggered(alert.detail));
-                }
-            }
-
-            if let (Some(path), Some(mut l)) = (audit, audit_log) {
-                l.append(
-                    AuditEventKind::SessionEnd,
-                    "Caged run finished",
-                    json!({"exit_code": exit_code}),
-                );
-                l.save(&path)?;
-            }
-
-            if let Some(err) = canary_err {
-                return Err(err);
-            }
-            Ok(exit_code)
+                policy: effective,
+                checkpoint,
+                canary,
+                audit,
+                vault_path: vault,
+                no_proxy,
+                allow_loopback_proxy,
+            })
         }
         Commands::Wrap {
             agent,
             preset,
             workspace,
+            checkpoint,
+            canary,
+            audit,
+            vault,
+            no_proxy,
+            allow_loopback_proxy,
             dry_run,
             args,
         } => {
@@ -510,23 +766,27 @@ fn run(cli: Cli) -> Result<i32> {
                         "preset": format!("{:?}", effective.meta.preset),
                         "workspace": ws,
                         "allow_hosts": effective.network.allow_hosts,
+                        "proxy_enabled": !no_proxy,
+                        "canary_enabled": canary,
                         "args": args,
                     }))
                     .map_err(|e| SmcError::Runtime(e.to_string()))?
                 );
                 return Ok(EXIT_OK);
             }
-            let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
-            let spec = SpawnSpec {
+            execute_caged_session(CagedRunOpts {
+                agent_label: bin.to_string(),
                 program: PathBuf::from(bin),
                 args,
                 workspace: ws,
-                env: BTreeMap::new(),
-                max_memory_mb: Some(effective.sandbox.max_memory_mb),
-                max_pids: Some(effective.sandbox.max_pids),
-            };
-            let status = sandbox.run_and_wait(&spec)?;
-            Ok(status.code().unwrap_or(1))
+                policy: effective,
+                checkpoint,
+                canary,
+                audit,
+                vault_path: vault,
+                no_proxy,
+                allow_loopback_proxy,
+            })
         }
         Commands::Sentinel { once } => {
             let registry = SessionRegistry::default_store()?;
@@ -553,6 +813,24 @@ fn run(cli: Cli) -> Result<i32> {
             );
             Ok(EXIT_OK)
         }
+        Commands::Ca { action } => match action {
+            CaAction::Export { out } => {
+                let paths = SmcPaths::discover()?;
+                let ca = LocalMitmCa::load_or_create(&paths.config_dir.join("ca"))?;
+                if let Some(out_path) = out {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(&out_path, ca.ca_cert_pem())?;
+                    println!("Exported ShellMind Cage Root CA to {}", out_path.display());
+                } else {
+                    print!("{}", ca.ca_cert_pem());
+                }
+                Ok(EXIT_OK)
+            }
+        },
         Commands::Vault { action } => {
             let pass = vault_passphrase()?;
             match action {
@@ -640,6 +918,32 @@ fn run(cli: Cli) -> Result<i32> {
                         if frozen { "frozen" } else { "running" }
                     );
                     Ok(EXIT_OK)
+                }
+                ServiceAction::Proxy {
+                    listen,
+                    target,
+                    pid,
+                    idle_after,
+                    wake_timeout_ms,
+                } => {
+                    let cfg = WakeProxyConfig {
+                        listen_addr: listen,
+                        target_addr: target,
+                        target_pid: pid,
+                        idle_after: Duration::from_secs(idle_after),
+                        wake_timeout: Duration::from_millis(wake_timeout_ms),
+                    };
+                    let handle = WakeProxy::start(cfg, Arc::new(NativeFreezer::new()))?;
+                    println!(
+                        "WakeProxy listening on {} -> {} (pid={}, idle_after={}s)",
+                        handle.local_addr(),
+                        target,
+                        pid,
+                        idle_after
+                    );
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                 }
             }
         }

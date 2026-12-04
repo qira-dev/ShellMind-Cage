@@ -1,4 +1,4 @@
-use crate::{new_session_id, SandboxRuntimeConfig};
+use crate::{new_session_id, CagedProcess, SandboxRuntimeConfig};
 use landlock::{
     path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI,
 };
@@ -8,7 +8,7 @@ use smc_core::{
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 
 pub(crate) fn probe_capabilities() -> SandboxCapabilities {
     let doc = probe_host_capabilities();
@@ -153,23 +153,18 @@ fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<Child> {
     })
 }
 
-pub(crate) fn spawn_caged(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedChild> {
+pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedProcess> {
     let child = spawn_child(cfg, spec)?;
-    let caps = probe_capabilities();
-    Ok(CagedChild {
+    let info = CagedChild {
         pid: child.id(),
         session_id: new_session_id(),
-        tier: if caps.filesystem_isolation {
+        tier: if probe_capabilities().filesystem_isolation {
             EnforcementTier::HardKernel
         } else {
             EnforcementTier::ProxyGuarded
         },
-    })
-}
-
-pub(crate) fn run_and_wait(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<ExitStatus> {
-    let mut child = spawn_child(cfg, spec)?;
-    child.wait().map_err(SmcError::Io)
+    };
+    Ok(CagedProcess::new(info, child))
 }
 
 pub(crate) fn kill_tree(child: &CagedChild) -> Result<()> {

@@ -1,4 +1,4 @@
-use crate::{new_session_id, SandboxRuntimeConfig};
+use crate::{new_session_id, CagedProcess, SandboxRuntimeConfig};
 use smc_core::{
     probe_host_capabilities, CagedChild, EnforcementTier, Result, SandboxCapabilities, SmcError,
     SpawnSpec,
@@ -6,7 +6,7 @@ use smc_core::{
 use std::collections::HashMap;
 use std::mem;
 use std::os::windows::io::AsRawHandle;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -108,7 +108,7 @@ fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child
     Ok((child, job))
 }
 
-pub(crate) fn spawn_caged(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedChild> {
+pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedProcess> {
     let (child, job) = spawn_with_job(cfg, spec)?;
     let pid = child.id();
     if !job.is_null() {
@@ -116,21 +116,12 @@ pub(crate) fn spawn_caged(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Resul
             reg.insert(pid, job as isize);
         }
     }
-    Ok(CagedChild {
+    let info = CagedChild {
         pid,
         session_id: new_session_id(),
         tier: EnforcementTier::OsProfile,
-    })
-}
-
-pub(crate) fn run_and_wait(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<ExitStatus> {
-    let (mut child, job) = spawn_with_job(cfg, spec)?;
-    let status = child.wait().map_err(SmcError::Io);
-    if !job.is_null() {
-        // SAFETY: Closing job handle after child exits.
-        unsafe { CloseHandle(job) };
-    }
-    status
+    };
+    Ok(CagedProcess::new(info, child))
 }
 
 pub(crate) fn kill_tree(child: &CagedChild) -> Result<()> {

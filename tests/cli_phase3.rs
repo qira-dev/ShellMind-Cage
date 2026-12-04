@@ -68,6 +68,7 @@ fn egress_proxy_swaps_phantom_on_allowed_host_redacts_echo_and_blocks_rogue() {
         listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         allow_loopback_upstream: true,
         redact_responses: true,
+        ..ProxyConfig::default()
     };
     let mut proxy = EgressProxy::start(cfg, policy, registry.clone()).expect("start proxy");
 

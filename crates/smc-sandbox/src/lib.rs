@@ -3,7 +3,43 @@ mod os;
 use smc_core::{CagedChild, Result, SandboxBackend, SandboxCapabilities, SpawnSpec};
 use smc_policy::CagePolicy;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Child, ExitStatus};
+
+/// Live handle to a spawned caged OS child process so callers can inspect its PID,
+/// register it in `SessionRegistry`, attach live tripwire kill hooks, and wait for exit.
+pub struct CagedProcess {
+    pub info: CagedChild,
+    child: Child,
+}
+
+impl CagedProcess {
+    pub(crate) fn new(info: CagedChild, child: Child) -> Self {
+        Self { info, child }
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.info.pid
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.info.session_id
+    }
+
+    #[must_use]
+    pub fn caged_child(&self) -> CagedChild {
+        self.info.clone()
+    }
+
+    pub fn kill_tree(&self) -> Result<()> {
+        os::kill_tree(&self.info)
+    }
+
+    pub fn wait(&mut self) -> Result<ExitStatus> {
+        self.child.wait().map_err(smc_core::SmcError::Io)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SandboxRuntimeConfig {
@@ -76,9 +112,15 @@ impl NativeSandbox {
         ))
     }
 
+    /// Spawn a live caged child handle without blocking on exit.
+    pub fn spawn_process(&self, spec: &SpawnSpec) -> Result<CagedProcess> {
+        os::spawn_process(&self.config, spec)
+    }
+
     /// Spawn a caged child and block until it exits, returning its `ExitStatus`.
     pub fn run_and_wait(&self, spec: &SpawnSpec) -> Result<ExitStatus> {
-        os::run_and_wait(&self.config, spec)
+        let mut proc = self.spawn_process(spec)?;
+        proc.wait()
     }
 }
 
@@ -88,7 +130,8 @@ impl SandboxBackend for NativeSandbox {
     }
 
     fn spawn_caged(&self, spec: &SpawnSpec) -> Result<CagedChild> {
-        os::spawn_caged(&self.config, spec)
+        let proc = self.spawn_process(spec)?;
+        Ok(proc.info)
     }
 
     fn kill_tree(&self, child: &CagedChild) -> Result<()> {

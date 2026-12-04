@@ -5,13 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-Trust Argon2id + XChaCha20-Poly1305 encrypted store, phantom-token injector, domain-bound egress proxy, and bidirectional leak redactor"
+description = "Zero-Trust Argon2id + XChaCha20-Poly1305 encrypted store, phantom-token injector, HTTP/HTTPS MITM egress proxy, canary tripwire hook, and bidirectional leak redactor"
 
 [dependencies]
 argon2.workspace = true
 base64.workspace = true
 chacha20poly1305.workspace = true
 rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smc-core = { path = "../smc-core" }

@@ -35,6 +35,10 @@ landlock = "0.4"
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"
+rcgen = { version = "0.13", features = ["pem", "ring", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sysinfo = "0.33"
@@ -77,6 +81,11 @@ smc-policy = { path = "crates/smc-policy" }
 smc-sandbox = { path = "crates/smc-sandbox" }
 smc-timetravel = { path = "crates/smc-timetravel" }
 smc-tui = { path = "crates/smc-tui" }
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 
 [profile.release]
 opt-level = 3
