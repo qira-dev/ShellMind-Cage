@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand, ValueEnum};
-use smc_core::{probe_host_capabilities, Result, SmcError, SmcPaths, EXIT_OK};
+use smc_core::{probe_host_capabilities, Result, SmcError, SmcPaths, SpawnSpec, EXIT_OK};
 use smc_policy::{CagePolicy, PolicyPreset};
+use smc_sandbox::NativeSandbox;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
@@ -66,6 +68,25 @@ enum Commands {
         #[command(subcommand)]
         action: PolicyAction,
     },
+
+    /// Execute a command or AI agent inside the OS-native zero-root sandbox
+    Run {
+        /// Optional path to cage.toml (falls back to ./cage.toml or --preset)
+        #[arg(short, long)]
+        policy: Option<PathBuf>,
+
+        /// Preset to use when no cage.toml is provided
+        #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
+        preset: PresetArg,
+
+        /// Workspace root directory allowed for read/write
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+
+        /// Command and arguments to execute inside the cage
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -78,7 +99,18 @@ enum PolicyAction {
     },
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Result<CagePolicy> {
+    if let Some(p) = policy_path {
+        return CagePolicy::from_file(p);
+    }
+    let default_file = PathBuf::from("cage.toml");
+    if default_file.exists() {
+        return CagePolicy::from_file(&default_file);
+    }
+    Ok(CagePolicy::from_preset(preset.into()))
+}
+
+fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Commands::Init {
             preset,
@@ -100,7 +132,7 @@ fn run(cli: Cli) -> Result<()> {
                 policy.meta.preset,
                 policy.meta.version
             );
-            Ok(())
+            Ok(EXIT_OK)
         }
         Commands::Doctor { json } => {
             let report = probe_host_capabilities();
@@ -132,7 +164,7 @@ fn run(cli: Cli) -> Result<()> {
                     println!("  [{badge}] {:<24} {}", cap.name, cap.detail);
                 }
             }
-            Ok(())
+            Ok(EXIT_OK)
         }
         Commands::Policy { action } => match action {
             PolicyAction::Check { file } => {
@@ -145,16 +177,39 @@ fn run(cli: Cli) -> Result<()> {
                     policy.network.allow_hosts.len(),
                     policy.mcp.default_action
                 );
-                Ok(())
+                Ok(EXIT_OK)
             }
         },
+        Commands::Run {
+            policy,
+            preset,
+            workspace,
+            cmd,
+        } => {
+            let effective = load_effective_policy(policy.as_ref(), preset)?;
+            let ws = match workspace {
+                Some(w) => fs::canonicalize(&w).unwrap_or(w),
+                None => std::env::current_dir()?,
+            };
+            let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
+            let spec = SpawnSpec {
+                program: PathBuf::from(&cmd[0]),
+                args: cmd[1..].to_vec(),
+                workspace: ws,
+                env: BTreeMap::new(),
+                max_memory_mb: Some(effective.sandbox.max_memory_mb),
+                max_pids: Some(effective.sandbox.max_pids),
+            };
+            let status = sandbox.run_and_wait(&spec)?;
+            Ok(status.code().unwrap_or(1))
+        }
     }
 }
 
 fn main() {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => process::exit(EXIT_OK),
+        Ok(code) => process::exit(code),
         Err(err) => {
             eprintln!("error: {err}");
             process::exit(err.exit_code());

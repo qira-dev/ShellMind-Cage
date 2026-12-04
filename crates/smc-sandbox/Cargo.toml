@@ -1,0 +1,22 @@
+[package]
+name = "smc-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform OS-native zero-root sandbox backends (Linux Landlock, macOS Seatbelt, Windows Job Objects)"
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-policy = { path = "../smc-policy" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
