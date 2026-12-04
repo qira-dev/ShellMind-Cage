@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, SetProcessWorkingSetSizeEx, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
+    OpenProcess, SetProcessWorkingSetSize, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
 };
 
 type NtSuspendOrResumeFn = unsafe extern "system" fn(HANDLE) -> i32;
@@ -44,7 +44,7 @@ pub(crate) fn freeze(pid: u32) -> Result<()> {
         }
         let status = nt_suspend(h);
         // Best-effort working-set memory trim while frozen
-        let _ = SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0);
+        let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
         CloseHandle(h);
         if status != 0 {
             return Err(SmcError::Runtime(format!(
