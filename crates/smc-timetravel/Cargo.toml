@@ -1,0 +1,15 @@
+[package]
+name = "smc-timetravel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BLAKE3 content-addressed CoW snapshot store, SQLite checkpointing, sub-second rewind, and deterministic offline session replay"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smc-core = { path = "../smc-core" }
+walkdir.workspace = true

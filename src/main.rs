@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand, ValueEnum};
-use smc_core::{probe_host_capabilities, Result, SmcError, SmcPaths, SpawnSpec, EXIT_OK};
+use smc_core::{
+    probe_host_capabilities, Result, SmcError, SmcPaths, SnapshotBackend, SnapshotId, SpawnSpec,
+    EXIT_OK,
+};
 use smc_egress::EncryptedVault;
 use smc_policy::{CagePolicy, PolicyPreset};
 use smc_sandbox::NativeSandbox;
+use smc_timetravel::{SessionPlayer, TimeTravelStore};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -44,22 +48,16 @@ impl From<PresetArg> for PolicyPreset {
 enum Commands {
     /// Generate a canonical cage.toml policy file for this workspace
     Init {
-        /// Hardened policy preset to generate
         #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
         preset: PresetArg,
-
-        /// Destination file path
         #[arg(short, long, default_value = "cage.toml")]
         output: PathBuf,
-
-        /// Overwrite existing file if present
         #[arg(long)]
         force: bool,
     },
 
     /// Probe OS sandbox, CoW snapshot, process-freeze, and vault capabilities
     Doctor {
-        /// Output diagnostics as JSON
         #[arg(long)]
         json: bool,
     },
@@ -72,19 +70,15 @@ enum Commands {
 
     /// Execute a command or AI agent inside the OS-native zero-root sandbox
     Run {
-        /// Optional path to cage.toml (falls back to ./cage.toml or --preset)
         #[arg(short, long)]
         policy: Option<PathBuf>,
-
-        /// Preset to use when no cage.toml is provided
         #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
         preset: PresetArg,
-
-        /// Workspace root directory allowed for read/write
         #[arg(short, long)]
         workspace: Option<PathBuf>,
-
-        /// Command and arguments to execute inside the cage
+        /// Take a pre-run time-travel snapshot before spawning the command
+        #[arg(long)]
+        checkpoint: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -94,13 +88,43 @@ enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
+
+    /// Create or list BLAKE3 content-addressed time-travel snapshots
+    Snapshot {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(short, long, default_value = "manual")]
+        label: String,
+        #[arg(long)]
+        list: bool,
+    },
+
+    /// Rewind workspace files & local SQLite DBs to a previous snapshot
+    Rewind {
+        /// Snapshot ID to restore (defaults to latest snapshot)
+        step_id: Option<String>,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        /// Preview file deltas without modifying workspace files
+        #[arg(long)]
+        diff: bool,
+    },
+
+    /// Deterministically replay a recorded agent session offline
+    Replay {
+        session_id: String,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        until: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum PolicyAction {
-    /// Validate policy syntax, schema version, limits, and globs
     Check {
-        /// Path to cage.toml
         #[arg(short, long, default_value = "cage.toml")]
         file: PathBuf,
     },
@@ -108,28 +132,19 @@ enum PolicyAction {
 
 #[derive(Debug, Subcommand)]
 enum VaultAction {
-    /// Store or update an encrypted secret in the local vault
     Set {
-        /// Logical secret name (e.g., anthropic_prod)
         name: String,
-        /// Secret value to encrypt (prefer SMC_SECRET_VALUE env in scripts)
         #[arg(long)]
         value: Option<String>,
-        /// Optional custom vault file path
         #[arg(long)]
         vault: Option<PathBuf>,
     },
-    /// List stored secret names (never prints plaintext values)
     List {
-        /// Optional custom vault file path
         #[arg(long)]
         vault: Option<PathBuf>,
     },
-    /// Remove a secret from the local vault
     Rm {
-        /// Logical secret name to remove
         name: String,
-        /// Optional custom vault file path
         #[arg(long)]
         vault: Option<PathBuf>,
     },
@@ -144,6 +159,13 @@ fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Re
         return CagePolicy::from_file(&default_file);
     }
     Ok(CagePolicy::from_preset(preset.into()))
+}
+
+fn resolve_workspace(ws: Option<PathBuf>) -> Result<PathBuf> {
+    match ws {
+        Some(w) => Ok(fs::canonicalize(&w).unwrap_or(w)),
+        None => Ok(std::env::current_dir()?),
+    }
 }
 
 fn resolve_vault_path(custom: Option<PathBuf>) -> Result<PathBuf> {
@@ -233,13 +255,17 @@ fn run(cli: Cli) -> Result<i32> {
             policy,
             preset,
             workspace,
+            checkpoint,
             cmd,
         } => {
             let effective = load_effective_policy(policy.as_ref(), preset)?;
-            let ws = match workspace {
-                Some(w) => fs::canonicalize(&w).unwrap_or(w),
-                None => std::env::current_dir()?,
-            };
+            let ws = resolve_workspace(workspace)?;
+            if checkpoint {
+                let store = TimeTravelStore::open(&ws)?;
+                let snap = store.snapshot(&ws, &format!("pre-run:{}", cmd[0]))?;
+                let _ = store.prune(effective.timetravel.max_snapshots);
+                eprintln!("[smc] checkpoint saved: {}", snap.0);
+            }
             let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
             let spec = SpawnSpec {
                 program: PathBuf::from(&cmd[0]),
@@ -288,6 +314,78 @@ fn run(cli: Cli) -> Result<i32> {
                     Ok(EXIT_OK)
                 }
             }
+        }
+        Commands::Snapshot {
+            workspace,
+            label,
+            list,
+        } => {
+            let ws = resolve_workspace(workspace)?;
+            let store = TimeTravelStore::open(&ws)?;
+            if list {
+                for m in store.list_manifests()? {
+                    println!("{}  files={}  label={}", m.id, m.files.len(), m.label);
+                }
+            } else {
+                let id = store.snapshot(&ws, &label)?;
+                println!("{}", id.0);
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Rewind {
+            step_id,
+            workspace,
+            diff,
+        } => {
+            let ws = resolve_workspace(workspace)?;
+            let store = TimeTravelStore::open(&ws)?;
+            let id = match step_id {
+                Some(s) => SnapshotId(s),
+                None => store.latest_id()?,
+            };
+            if diff {
+                let deltas = store.diff_against_workspace(&ws, &id)?;
+                for d in &deltas {
+                    println!("{:?} {}", d.kind, d.path.display());
+                }
+                println!("total_deltas={}", deltas.len());
+            } else {
+                let report = store.rewind(&ws, &id)?;
+                println!(
+                    "Rewound to {} (restored={}, removed={}, elapsed={}ms)",
+                    report.snapshot_id.0,
+                    report.restored_files,
+                    report.removed_files,
+                    report.elapsed_ms
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Replay {
+            session_id,
+            workspace,
+            until,
+            json,
+        } => {
+            let ws = resolve_workspace(workspace)?;
+            let player = SessionPlayer::load(&ws, &session_id)?;
+            let summary = player.replay(until);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary)
+                        .map_err(|e| SmcError::Runtime(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Session {} — replayed {}/{} events",
+                    summary.session_id, summary.replayed_events, summary.total_events
+                );
+                for ev in &summary.events {
+                    println!("  [step {:>3}] {:?} {}", ev.step, ev.kind, ev.payload);
+                }
+            }
+            Ok(EXIT_OK)
         }
     }
 }
