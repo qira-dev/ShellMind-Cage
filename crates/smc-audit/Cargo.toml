@@ -1,0 +1,17 @@
+[package]
+name = "smc-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ed25519-signed BLAKE3 Merkle audit log, deterministic verifier, and JSON/Markdown/SARIF compliance exporter for ShellMind Cage"
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smc-core = { path = "../smc-core" }

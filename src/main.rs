@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use smc_audit::{AuditEventKind, AuditReceipt, MerkleAuditLog};
 use smc_canary::CanaryTrap;
 use smc_core::{
     probe_host_capabilities, FreezeBackend, Result, SmcError, SmcPaths, SnapshotBackend,
@@ -48,6 +50,13 @@ impl From<PresetArg> for PolicyPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ExportFormat {
+    Json,
+    Markdown,
+    Sarif,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Generate a canonical cage.toml policy file for this workspace
@@ -84,6 +93,9 @@ enum Commands {
         checkpoint: bool,
         #[arg(long)]
         canary: bool,
+        /// Write an Ed25519-signed BLAKE3 Merkle audit receipt for this run
+        #[arg(long)]
+        audit: Option<PathBuf>,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -110,6 +122,12 @@ enum Commands {
     Service {
         #[command(subcommand)]
         action: ServiceAction,
+    },
+
+    /// Verify or export cryptographic BLAKE3 Merkle audit receipts
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
     },
 
     /// Create or list BLAKE3 content-addressed time-travel snapshots
@@ -203,12 +221,23 @@ enum GovernorAction {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
-    /// Freeze a running process to 0% CPU
     Freeze { pid: u32 },
-    /// Resume (thaw) a frozen process
     Wake { pid: u32 },
-    /// Check whether a process is currently frozen
     Status { pid: u32 },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// Verify BLAKE3 Merkle chain and Ed25519 signatures of an audit receipt
+    Verify { file: PathBuf },
+    /// Export an audit receipt as JSON, Markdown, or SARIF 2.1.0
+    Export {
+        file: PathBuf,
+        #[arg(short, long, value_enum, default_value_t = ExportFormat::Markdown)]
+        format: ExportFormat,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Result<CagePolicy> {
@@ -270,7 +299,7 @@ fn run(cli: Cli) -> Result<i32> {
             let report = probe_host_capabilities();
             let paths = SmcPaths::discover()?;
             if json {
-                let payload = serde_json::json!({
+                let payload = json!({
                     "os": report.os,
                     "arch": report.arch,
                     "os_family": report.os_family,
@@ -318,10 +347,23 @@ fn run(cli: Cli) -> Result<i32> {
             workspace,
             checkpoint,
             canary,
+            audit,
             cmd,
         } => {
             let effective = load_effective_policy(policy.as_ref(), preset)?;
             let ws = resolve_workspace(workspace)?;
+            let mut audit_log = audit.as_ref().map(|_| {
+                let mut l = MerkleAuditLog::new(
+                    format!("run-{}", std::process::id()),
+                    effective.audit.sign_ed25519,
+                );
+                l.append(
+                    AuditEventKind::SessionStart,
+                    format!("Caged run started in {}", ws.display()),
+                    json!({"preset": format!("{:?}", effective.meta.preset)}),
+                );
+                l
+            });
             if checkpoint {
                 let store = TimeTravelStore::open(&ws)?;
                 let snap = store.snapshot(&ws, &format!("pre-run:{}", cmd[0]))?;
@@ -343,12 +385,43 @@ fn run(cli: Cli) -> Result<i32> {
                 max_pids: Some(effective.sandbox.max_pids),
             };
             let status = sandbox.run_and_wait(&spec)?;
+            let exit_code = status.code().unwrap_or(1);
+
+            if let Some(ref mut l) = audit_log {
+                l.append(
+                    AuditEventKind::CommandExec,
+                    format!("Executed {}", cmd[0]),
+                    json!({"args": &cmd[1..], "exit_code": exit_code}),
+                );
+            }
+
+            let mut canary_err = None;
             if let Some(t) = &trap {
                 if let Some(alert) = t.check_integrity() {
-                    return Err(SmcError::CanaryTriggered(alert.detail));
+                    if let Some(ref mut l) = audit_log {
+                        l.append(
+                            AuditEventKind::CanaryTrigger,
+                            alert.detail.clone(),
+                            json!({"decoy": alert.decoy_file}),
+                        );
+                    }
+                    canary_err = Some(SmcError::CanaryTriggered(alert.detail));
                 }
             }
-            Ok(status.code().unwrap_or(1))
+
+            if let (Some(path), Some(mut l)) = (audit, audit_log) {
+                l.append(
+                    AuditEventKind::SessionEnd,
+                    "Caged run finished",
+                    json!({"exit_code": exit_code}),
+                );
+                l.save(&path)?;
+            }
+
+            if let Some(err) = canary_err {
+                return Err(err);
+            }
+            Ok(exit_code)
         }
         Commands::Vault { action } => {
             let pass = vault_passphrase()?;
@@ -440,6 +513,39 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Commands::Audit { action } => match action {
+            AuditAction::Verify { file } => {
+                let receipt = AuditReceipt::load(&file)?;
+                let report = receipt.verify()?;
+                println!(
+                    "VERIFIED: session={} entries={} signed={} merkle_root={}",
+                    report.session_id, report.entry_count, report.signed, report.merkle_root
+                );
+                Ok(EXIT_OK)
+            }
+            AuditAction::Export {
+                file,
+                format,
+                output,
+            } => {
+                let receipt = AuditReceipt::load(&file)?;
+                receipt.verify()?;
+                let rendered = match format {
+                    ExportFormat::Json => serde_json::to_string_pretty(&receipt)
+                        .map_err(|e| SmcError::Runtime(e.to_string()))?,
+                    ExportFormat::Markdown => receipt.export_markdown(),
+                    ExportFormat::Sarif => serde_json::to_string_pretty(&receipt.export_sarif())
+                        .map_err(|e| SmcError::Runtime(e.to_string()))?,
+                };
+                if let Some(out_path) = output {
+                    fs::write(&out_path, rendered)?;
+                    println!("Exported audit receipt to {}", out_path.display());
+                } else {
+                    println!("{rendered}");
+                }
+                Ok(EXIT_OK)
+            }
+        },
         Commands::Snapshot {
             workspace,
             label,
