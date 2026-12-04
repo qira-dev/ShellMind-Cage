@@ -1,0 +1,20 @@
+[package]
+name = "smc-freeze"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Idle-first cross-platform process freeze/thaw and TCP/HTTP wake-on-request proxy for ShellMind Cage"
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

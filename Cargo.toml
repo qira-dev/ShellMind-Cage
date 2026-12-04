@@ -9,6 +9,7 @@ members = [
     "crates/smc-mcp-guard",
     "crates/smc-canary",
     "crates/smc-governor",
+    "crates/smc-freeze",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
 zeroize = { version = "1.8", features = ["derive"] }
@@ -61,6 +63,7 @@ serde_json.workspace = true
 smc-canary = { path = "crates/smc-canary" }
 smc-core = { path = "crates/smc-core" }
 smc-egress = { path = "crates/smc-egress" }
+smc-freeze = { path = "crates/smc-freeze" }
 smc-governor = { path = "crates/smc-governor" }
 smc-mcp-guard = { path = "crates/smc-mcp-guard" }
 smc-policy = { path = "crates/smc-policy" }

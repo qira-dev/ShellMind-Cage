@@ -3,10 +3,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use smc_canary::CanaryTrap;
 use smc_core::{
-    probe_host_capabilities, Result, SmcError, SmcPaths, SnapshotBackend, SnapshotId, SpawnSpec,
-    EXIT_OK,
+    probe_host_capabilities, FreezeBackend, Result, SmcError, SmcPaths, SnapshotBackend,
+    SnapshotId, SpawnSpec, EXIT_OK,
 };
 use smc_egress::EncryptedVault;
+use smc_freeze::NativeFreezer;
 use smc_governor::SessionGovernor;
 use smc_mcp_guard::McpFirewall;
 use smc_policy::{CagePolicy, PolicyPreset};
@@ -81,7 +82,6 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(long)]
         checkpoint: bool,
-        /// Plant honeypot canary files before run and verify integrity on exit
         #[arg(long)]
         canary: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -104,6 +104,12 @@ enum Commands {
     Governor {
         #[command(subcommand)]
         action: GovernorAction,
+    },
+
+    /// Freeze, wake, or inspect idle local services and background agents
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 
     /// Create or list BLAKE3 content-addressed time-travel snapshots
@@ -181,7 +187,6 @@ enum McpAction {
 
 #[derive(Debug, Subcommand)]
 enum GovernorAction {
-    /// Simulate or check an LLM usage event against session USD & rate caps
     Check {
         #[arg(long)]
         model: String,
@@ -194,6 +199,16 @@ enum GovernorAction {
         #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
         preset: PresetArg,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Freeze a running process to 0% CPU
+    Freeze { pid: u32 },
+    /// Resume (thaw) a frozen process
+    Wake { pid: u32 },
+    /// Check whether a process is currently frozen
+    Status { pid: u32 },
 }
 
 fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Result<CagePolicy> {
@@ -402,6 +417,29 @@ fn run(cli: Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
+        Commands::Service { action } => {
+            let freezer = NativeFreezer::new();
+            match action {
+                ServiceAction::Freeze { pid } => {
+                    freezer.freeze(pid)?;
+                    println!("Frozen pid {pid}");
+                    Ok(EXIT_OK)
+                }
+                ServiceAction::Wake { pid } => {
+                    freezer.thaw(pid)?;
+                    println!("Woke pid {pid}");
+                    Ok(EXIT_OK)
+                }
+                ServiceAction::Status { pid } => {
+                    let frozen = freezer.is_frozen(pid)?;
+                    println!(
+                        "pid={pid} state={}",
+                        if frozen { "frozen" } else { "running" }
+                    );
+                    Ok(EXIT_OK)
+                }
+            }
+        }
         Commands::Snapshot {
             workspace,
             label,

@@ -657,6 +657,7 @@ dependencies = [
  "smc-canary",
  "smc-core",
  "smc-egress",
+ "smc-freeze",
  "smc-governor",
  "smc-mcp-guard",
  "smc-policy",
@@ -703,6 +704,15 @@ dependencies = [
  "smc-core",
  "smc-policy",
  "zeroize",
+]
+
+[[package]]
+name = "smc-freeze"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "smc-core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
