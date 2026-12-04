@@ -31,9 +31,9 @@
 * Wire `smc run [--policy cage.toml] -- <cmd...>`.
 * **CI & Acceptance Gate:** OS-specific integration tests on Linux, macOS, and Windows prove a caged child **cannot** read denied paths outside workspace and all grandchildren die cleanly on `kill_tree`.
 
-## Phase 3 — Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-vault`)
+## Phase 3 — Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-egress`)
 
-**Crates:** `smc-vault`  
+**Crates:** `smc-egress`  
 **Goal:** Ensure no caged agent ever sees a plaintext secret.
 
 * Implement `Argon2id` + `XChaCha20-Poly1305` local encrypted vault (`0700`/`0600` perms on Unix) + OS Keychain integration (`smc vault set|list|rm|bind`).

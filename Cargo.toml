@@ -4,6 +4,7 @@ members = [
     "crates/smc-core",
     "crates/smc-policy",
     "crates/smc-sandbox",
+    "crates/smc-egress",
 ]
 
 [workspace.package]
@@ -14,11 +15,15 @@ license = "MIT"
 repository = "https://github.com/qira-dev/ShellMind-Cage"
 
 [workspace.dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 directories = "5.0"
 globset = "0.4"
 landlock = "0.4"
 libc = "0.2"
+rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -29,6 +34,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [package]
 name = "shellmind-cage"
@@ -47,6 +53,7 @@ path = "src/main.rs"
 clap.workspace = true
 serde_json.workspace = true
 smc-core = { path = "crates/smc-core" }
+smc-egress = { path = "crates/smc-egress" }
 smc-policy = { path = "crates/smc-policy" }
 smc-sandbox = { path = "crates/smc-sandbox" }
 

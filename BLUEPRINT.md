@@ -26,7 +26,7 @@ It consolidates 12+ fragmented tools (`Docker`/`Bubblewrap`/`Firejail`, `Vault`/
 - **Windows (10/11):** Native Win32 **Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, CPU/RAM/process caps) + **AppContainer** / Restricted Token execution.
 - **Capability Negotiation (`smc doctor`):** Reports exact enforcement tier (`HARD_KERNEL`, `OS_PROFILE`, `PROXY_GUARDED`) per OS without silent fallback.
 
-### Pillar 2 — Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-vault`)
+### Pillar 2 — Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-egress`)
 - **Encrypted Local Vault:** `Argon2id` KDF + `XChaCha20-Poly1305` authenticated encryption, sealed via OS Keychain when available (Linux Secret Service, macOS Keychain, Windows DPAPI) or master passphrase.
 - **Phantom Tokens:** Child processes receive non-functional phantom tokens (`smc_ph_<24-char-base62>`) via env vars or virtual `.env`.
 - **Domain-Bound Egress Swap:** Local Rust HTTP/HTTPS egress proxy swaps phantom → real secret **only** on exact TLS-verified `(host, path_prefix, method)` matches.
@@ -77,7 +77,7 @@ smc-core          (0 internal deps: shared types, error enums, cross-platform tr
   ├── smc-policy      -> smc-core
   ├── smc-audit       -> smc-core
   ├── smc-sandbox     -> smc-core, smc-policy
-  ├── smc-vault       -> smc-core, smc-policy, smc-audit
+  ├── smc-egress       -> smc-core, smc-policy, smc-audit
   ├── smc-timetravel  -> smc-core, smc-audit
   ├── smc-freeze      -> smc-core, smc-policy
   ├── smc-canary      -> smc-core, smc-audit
@@ -173,7 +173,7 @@ sign_ed25519 = true
 
 ## 6. Runtime Architecture, IPC, Paths & Exit Codes
 
-- **Async/Sync Split:** Use `tokio` (lean `rt-multi-thread`, `net`, `io-util`, `time`, `signal`, `sync` features) strictly for network proxies (`smc-vault`, `smc-mcp-guard`, `smc-freeze`, `smc-governor`) and IPC; keep OS syscalls, hashing, and CLI commands direct and synchronous where possible.
+- **Async/Sync Split:** Use `tokio` (lean `rt-multi-thread`, `net`, `io-util`, `time`, `signal`, `sync` features) strictly for network proxies (`smc-egress`, `smc-mcp-guard`, `smc-freeze`, `smc-governor`) and IPC; keep OS syscalls, hashing, and CLI commands direct and synchronous where possible.
 - **Local Daemon IPC (`smc sentinel` ↔ `smc run`/`smc service`):** JSON-RPC 2.0 over Unix Domain Socket (`$XDG_RUNTIME_DIR/smc/daemon.sock`, mode `0600`) on Linux/macOS and Named Pipe (`\\.\pipe\shellmind-cage-<user>`) on Windows.
 - **OS Storage Paths (via `directories` crate):**
   - Config/Vault: Linux `~/.config/smc/`, macOS `~/Library/Application Support/smc/`, Windows `%APPDATA%\smc\` (dir `0700`, vault/key files `0600` on Unix).
