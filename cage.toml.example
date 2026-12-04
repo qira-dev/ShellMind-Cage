@@ -1,0 +1,88 @@
+# ShellMind Cage — Canonical Policy Example (schema v1)
+# Generate a tailored policy for any workspace with: `smc init --preset dev|strict|ci|paranoid`
+# Validate with fail-closed semantics:               `smc policy check -f cage.toml`
+
+[meta]
+version = 1
+preset = "dev"
+
+[sandbox]
+workspace = "."
+allow_read = [
+    "/usr",
+    "/lib",
+    "/etc/ssl/certs",
+]
+allow_write = ["."]
+deny_paths = [
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.config/google-chrome",
+]
+max_memory_mb = 4096
+max_pids = 128
+
+[network]
+default = "deny"
+allow_hosts = [
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "github.com",
+    "crates.io",
+]
+block_private_ips = true
+
+[vault]
+enabled = true
+redact_responses = true
+# Example phantom-token binding (store real secret with `smc vault set openai_key`):
+# [[vault.bindings]]
+# env = "OPENAI_API_KEY"
+# secret = "openai_key"
+# allow_host = "api.openai.com"
+# path_prefix = "/v1/"
+# methods = ["POST", "GET"]
+bindings = []
+
+[mcp]
+pin_tool_schemas = true
+block_unicode_stego = true
+default_action = "approve"
+allow_tools = [
+    "read_file",
+    "list_dir",
+    "grep_search",
+]
+deny_tools = [
+    "delete_database",
+    "drop_table",
+]
+
+[timetravel]
+enabled = true
+auto_checkpoint = true
+max_snapshots = 200
+snapshot_sqlite = true
+
+[freeze]
+idle_after_secs = 300
+wake_timeout_ms = 5000
+
+[canary]
+enabled = true
+decoy_files = [
+    ".env.production.canary",
+    ".aws_canary_credentials",
+]
+action_on_trigger = "freeze"
+
+[governor]
+max_session_usd = 5.0
+max_tokens_per_min = 200000
+max_identical_repeats = 5
+
+[audit]
+enabled = true
+sign_ed25519 = true

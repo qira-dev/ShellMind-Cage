@@ -1,57 +1,304 @@
-# ShellMind Cage (`smc`)
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+  <img alt="ShellMind Cage" src="assets/wordmark-light.svg" width="460">
+</picture>
+
+**Cross-Platform Pure-Rust Zero-Trust AI Agent Sandbox, Phantom-Token HTTPS Proxy, MCP Firewall, Time-Travel Rollback & Idle-Freeze Runtime**
+
+*Confines AI coding agents (`claude`, `codex`, `cursor`, `openclaw`) and arbitrary CLI workloads inside OS-native rootless sandboxes (`Linux Landlock LSM`, `macOS Seatbelt SBPL`, `Windows Win32 Job Objects`)—swapping ephemeral phantom tokens over live `HTTPS CONNECT` MITM, pinning MCP tool schemas against rug-pulls, tripping live honeypot kill-switches, rewinding broken edits + SQLite DBs via BLAKE3 snapshots, freezing idle services to ~0% CPU, and signing every session in an Ed25519 BLAKE3 Merkle audit log—in one single native binary with zero Docker, zero Python, and zero Node.js.*
 
 [![CI](https://github.com/qira-dev/ShellMind-Cage/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Cage/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/qira-dev/ShellMind-Cage?label=Release&color=0284C7)](https://github.com/qira-dev/ShellMind-Cage/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B_(2021_Edition)-orange.svg)](Cargo.toml)
+[![Sandbox](https://img.shields.io/badge/Sandbox-Linux_Landlock_%7C_macOS_Seatbelt_%7C_Windows_Job-informational.svg)](#cross-platform-sandbox--freeze-matrix)
+[![Egress MITM](https://img.shields.io/badge/Egress-HTTPS_CONNECT_MITM_%7C_Phantom_Vault-teal.svg)](#system-architecture)
+[![MCP Firewall](https://img.shields.io/badge/MCP-JSON--RPC_2.0_Schema_Pinning-purple.svg)](#the-10-pillar-zero-trust-runtime)
+[![Audit](https://img.shields.io/badge/Audit-Ed25519_%2B_BLAKE3_Merkle_%7C_SARIF_2.1.0-informational.svg)](#the-10-pillar-zero-trust-runtime)
 
-**Zero-Trust AI Agent Runtime, Phantom-Token Credential Proxy, MCP Firewall, Time-Travel Rollback Engine, Canary Tripwire, Cost Circuit Breaker, and Idle-Freeze Micro-Runtime — in a single pure-Rust cross-platform binary.**
+[**Architecture**](#system-architecture) · [**10-Pillar Runtime**](#the-10-pillar-zero-trust-runtime) · [**OS Sandbox Matrix**](#cross-platform-sandbox--freeze-matrix) · [**Quickstart**](#quickstart) · [**CLI Reference (16 Commands)**](#cli-command-reference) · [**Policy & Exit Codes**](#policy-schema-cagetoml--deterministic-exit-codes) · [**Blueprint**](BLUEPRINT.md)
 
-> Runs natively on **Linux** (Ubuntu, Debian, AlmaLinux, RHEL, Fedora, Arch — rootless), **macOS** (Apple Silicon & Intel), and **Windows** (10/11). Zero Docker daemon, zero Python, zero Node.js required.
+</div>
 
-## Core Pillars (10-in-1)
+---
 
-1. **OS-Native Zero-Root Sandbox (`smc-sandbox`)** — Linux `Landlock LSM` + `PR_SET_NO_NEW_PRIVS`, macOS `Seatbelt` SBPL, Windows `Job Objects` (`KILL_ON_JOB_CLOSE`).
-2. **Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-egress`)** — `Argon2id` + `XChaCha20-Poly1305` vault; agents only see `smc_ph_*` phantom tokens swapped only on allowlisted `(host, path, method)` with bidirectional leak redaction.
-3. **MCP Protocol Firewall & Rug-Pull Guard (`smc-mcp-guard`)** — Transparent `stdio` MCP proxy with per-tool policies, BLAKE3 schema pinning, and Unicode Tag/Bidi stego + prompt-injection filtering.
-4. **Time-Travel CoW Snapshots & Deterministic Replay (`smc-timetravel`)** — Sub-100ms workspace & SQLite rollback (`smc rewind`) and offline session replay (`smc replay`).
-5. **Idle-First Freeze & Wake-on-Request Runtime (`smc-freeze`)** — Freeze idle local services/agents to 0% CPU and wake them transparently on incoming TCP/HTTP requests.
-6. **Canary-File Tripwires (`smc-canary`)** — Virtual decoy honeypot files triggering exit code `11` on tampering or token exfiltration.
-7. **Token, Cost & Runaway-Loop Circuit Breaker (`smc-governor`)** — Provider-aware LLM USD/token budgets and infinite-loop detection triggering exit code `12`.
-8. **Live Sentinel TUI & Instant Kill-Switch (`smc-tui`)** — Real-time `ratatui` control room (`smc sentinel`) with full process-tree termination (`smc kill`).
-9. **Cryptographic BLAKE3 Merkle Audit Log (`smc-audit`)** — Ed25519-signed tamper-evident session receipts exportable as `JSON`, `Markdown`, and `SARIF 2.1.0`.
-10. **Policy-as-Code & Zero-Config Wrappers (`smc-policy` + `smc`)** — `cage.toml` presets (`dev`, `strict`, `ci`, `paranoid`) and drop-in `smc wrap claude|codex|cursor|openclaw`.
+## Why ShellMind Cage?
 
-## Quick Start
+Autonomous AI coding agents execute shell commands, edit files, query local databases, call external MCP tools, and consume live API credentials at machine speed. Running them directly on a developer workstation or CI runner exposes every secret in `~/.ssh`, `~/.aws`, `~/.env`, and browser profiles to prompt injection, hallucinated `rm -rf`, or poisoned MCP servers.
 
-```bash
-# Build & install from source (Rust 1.85+)
-cargo build --release --bin smc
-cp target/release/smc ~/.cargo/bin/smc
+Existing containment approaches break down in practice:
 
-# 1. Inspect host OS sandbox capabilities
-smc doctor
+1. **Docker / Heavy VMs** require root daemons, slow image builds, broken bind-mount permissions, and still hand real API keys straight into container environment variables where prompt injection can exfiltrate them.
+2. **Wrapper Scripts & Approval Prompts** fatigue developers into clicking "Allow All" while offering zero defense against mid-session MCP tool rug-pulls, Unicode steganography, runaway LLM token spend, or broken multi-file edits.
 
-# 2. Generate a hardened cage.toml policy
-smc init --preset strict
+**ShellMind Cage (`smc`)** eliminates both failure modes with a deterministic, zero-dependency Rust runtime:
 
-# 3. Run any command or AI agent inside the cage with checkpoint, canary, and signed audit receipt
-smc run --checkpoint --canary --audit session.smc-audit -- <your-command>
+- **Zero-Root OS-Native Sandboxing (`smc-sandbox`):** Enforces workspace confinement, deny-lists (`~/.ssh`, `~/.aws`, `~/.gnupg`, Chrome profiles), memory/PID caps, and atomic process-group termination directly via **Linux Landlock LSM + `PR_SET_NO_NEW_PRIVS`**, **macOS Seatbelt SBPL**, and **Windows Win32 Job Objects**—starting in milliseconds with no Docker daemon.
+- **Zero-Exposure Phantom-Token `HTTPS CONNECT` MITM Proxy (`smc-egress`):** Real secrets stay encrypted on disk (**Argon2id + XChaCha20-Poly1305**) and zeroized in RAM. Every `smc run` / `smc wrap` auto-starts a local `EgressProxy` + ECDSA P-256 `LocalMitmCa`, injecting ephemeral `smc_ph_*` phantom tokens and `HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE` into the agent. Real keys are swapped **only** for matching `(host, path_prefix, method)` bindings and any echoed secret (raw, Base64, URL-encoded) is redacted to `[REDACTED:SMC_SECRET]`.
+- **Live Canary Honeypot Tripwire (`smc-canary`):** Plants decoy credential files inside the workspace and wires their tokens directly into the live `EgressProxy`. If a compromised agent attempts to exfiltrate a decoy token—or tampers with a decoy file—the tripwire fires `kill_tree()` immediately and exits with deterministic code **`11`**.
+- **Semantic MCP Protocol Firewall (`smc-mcp-guard`):** Sits transparently on `stdio` JSON-RPC 2.0 in front of any MCP server, pinning every tool's schema hash with **BLAKE3** to block mid-session rug-pull mutations (`-32010`), stripping Unicode Tag/Bidi steganography (`U+E0000..U+E007F`, `U+202A..U+202E`), and enforcing `allow`/`deny`/`approve` tool policies.
+- **BLAKE3 Time-Travel Rollback & Idle-Freeze (`smc-timetravel` · `smc-freeze`):** Content-addressed snapshots rewind broken agent edits and local **SQLite + WAL** databases in milliseconds, while `WakeProxy` freezes idle local services to ~0% CPU and wakes them transparently on incoming TCP traffic.
+- **Live Sentinel Control Room & Cryptographic Receipts (`smc-tui` · `smc-audit`):** Every `smc run` and `smc wrap` auto-registers in `SessionRegistry` for live monitoring in `smc sentinel` and sub-5ms `smc kill`, while `--audit` seals every session into an **Ed25519-signed BLAKE3 Merkle receipt** exportable to JSON, Markdown, and **SARIF 2.1.0**.
 
-# 4. Zero-config AI agent wrapper
-smc wrap claude --preset dev
+| Capability | Raw Agent on Host | Docker Container | **ShellMind Cage (`smc`)** |
+| :--- | :---: | :---: | :---: |
+| Rootless / Zero Daemon Startup | Yes | No (root daemon / VM) | **Yes (OS-native, ms startup)** |
+| Agent Never Sees Real API Keys | No | No (env vars readable) | **Yes (Phantom-Token HTTPS MITM)** |
+| Blocks Echoed Secret Leaks in Responses | No | No | **Yes (Raw / Base64 / URL-encoded)** |
+| Live Canary Exfiltration Auto-Kill | No | No | **Yes (Real-time `kill_tree`, exit `11`)** |
+| MCP Schema Rug-Pull & Stego Firewall | No | No | **Yes (BLAKE3 pinning + Bidi/Tag filter)** |
+| Instant File + SQLite WAL Time-Travel | No | No | **Yes (`smc snapshot` / `smc rewind`)** |
+| Idle Service Freeze + Wake-on-Traffic | No | No | **Yes (`smc service freeze` / `proxy`)** |
+| Tamper-Evident Signed Audit Receipt | No | No | **Yes (Ed25519 + BLAKE3 Merkle + SARIF)** |
 
-# 5. Rewind workspace to last checkpoint in milliseconds
-smc rewind
+---
 
-# 6. Verify signed BLAKE3 Merkle audit receipt & export SARIF 2.1.0
-smc audit verify session.smc-audit
-smc audit export session.smc-audit --format sarif
+## System Architecture
 
-# 7. Launch live Sentinel TUI mission control
-smc sentinel
+```mermaid
+flowchart TD
+    subgraph Surfaces["User & Agent Surfaces (smc / shellmind-cage — 16 Subcommands)"]
+        S1["Zero-Config Wrappers & Runner\nsmc wrap claude|codex|cursor|openclaw · smc run"]
+        S2["Live Control Room & Kill-Switch\nsmc sentinel (ratatui) · smc kill"]
+        S3["MCP & Service Proxies\nsmc mcp proxy · smc service proxy"]
+    end
+
+    subgraph Runtime["ShellMind Cage Core Runtime (11 Pure-Rust Crates · #![forbid(unsafe_code)] Core)"]
+        P_POL["Policy Engine (smc-policy)\ncage.toml v1 · Fail-Closed · 4 Presets"]
+        P_SB["OS-Native Sandbox (smc-sandbox)\nLinux Landlock · macOS Seatbelt · Windows Job"]
+        P_EG["Egress MITM & Vault (smc-egress)\nArgon2id/XChaCha20 · LocalMitmCa · Phantom Swap"]
+        P_MCP["MCP Firewall (smc-mcp-guard)\nBLAKE3 Schema Pinning · Unicode Stego Filter"]
+        P_CAN["Canary & Governor (smc-canary · smc-governor)\nLive Honeypot Tripwire (11) · USD/Loop Breaker (12)"]
+        P_TT["Time-Travel & Freeze (smc-timetravel · smc-freeze)\nBLAKE3 CoW + SQLite WAL · SIGSTOP/NtSuspend + WakeProxy"]
+    end
+
+    subgraph Ledger["Observability, State & Cryptographic Proof"]
+        L_REG[("Live SessionRegistry\nsessions_active.json (0600)")]
+        L_AUD["Merkle Audit Log (smc-audit)\nEd25519 · BLAKE3 Chain · JSON/MD/SARIF"]
+    end
+
+    S1 --> P_POL --> P_SB
+    S1 --> P_EG
+    S1 --> P_CAN
+    S1 --> P_TT
+    S3 --> P_MCP
+    S3 --> P_TT
+    P_SB <-->|"Register / Unregister / Kill-Tree"| L_REG
+    S2 <--> L_REG
+    P_CAN -->|"on_tripwire -> kill_tree()"| P_SB
+    P_SB & P_EG & P_CAN --> L_AUD
 ```
 
-## Documentation
+### Live HTTPS CONNECT MITM Phantom-Token Swap & Canary Tripwire Flow
 
-- [Master Architectural Blueprint](BLUEPRINT.md)
-- [10-Phase Engineering Roadmap](ROADMAP.md)
-- [Multi-Agent Engineering Constitution](AGENTS.md)
-- [Changelog](CHANGELOG.md)
+Every `smc run` and `smc wrap` session automatically wires the local `EgressProxy`, `LocalMitmCa`, `PhantomRegistry`, `CanaryTrap`, and `SessionRegistry` together before spawning the caged process:
+
+```mermaid
+sequenceDiagram
+    participant SMC as smc run / smc wrap
+    participant REG as SessionRegistry & Sentinel
+    participant PRX as Local EgressProxy + LocalMitmCa
+    participant AGT as Caged Agent (Landlock / Seatbelt / Job)
+    participant API as Upstream HTTPS API (e.g. api.openai.com)
+
+    SMC->>PRX: Start on 127.0.0.1:0 with LocalMitmCa + PhantomRegistry + CanaryTokens
+    SMC->>AGT: Spawn with HTTP_PROXY, HTTPS_PROXY, SSL_CERT_FILE & smc_ph_* tokens
+    SMC->>REG: Register ActiveSession (PID, workspace, preset)
+    AGT->>PRX: CONNECT api.openai.com:443 + Authorization: Bearer smc_ph_...
+    PRX->>PRX: Verify allow_hosts, block private IPs, scan for canary tokens
+    alt Canary Token Detected in Outbound Payload
+        PRX-->>AGT: 403 Forbidden (SMC-BLOCKED: CANARY TRIPWIRE)
+        PRX->>SMC: on_tripwire() -> sandbox.kill_tree() immediately (exit 11)
+    else Authorized Binding Matches (host + path_prefix + method)
+        PRX->>API: TLS Upstream Request with real secret swapped in RAM
+        API-->>PRX: HTTPS 200 Response (even if secret echoed back)
+        PRX->>PRX: Redact raw / Base64 / URL-encoded secrets -> [REDACTED:SMC_SECRET]
+        PRX-->>AGT: Clean HTTPS 200 Response
+    end
+    AGT-->>SMC: Process exits
+    SMC->>REG: Unregister ActiveSession
+    SMC->>PRX: Stop proxy & revoke_all() phantom tokens (zeroized)
+```
+
+---
+
+## The 10-Pillar Zero-Trust Runtime
+
+ShellMind Cage is architected as **11 focused, independently tested Rust crates** linked into a single native binary (`smc` / `shellmind-cage`):
+
+| # | Pillar | Crate | Core Mechanism | CLI Entrypoints |
+| :-: | :--- | :--- | :--- | :--- |
+| **1** | **Host Core & Fail-Closed Policy** | `smc-core`, `smc-policy` | Cross-OS capability probe, deterministic exit codes, schema-v1 `cage.toml` validator & 4 presets (`dev`, `strict`, `ci`, `paranoid`) | `smc init`, `smc doctor`, `smc policy check` |
+| **2** | **OS-Native Rootless Sandbox** | `smc-sandbox` | Linux Landlock LSM + `RLIMIT_AS` + `setpgid`/`killpg`, macOS Seatbelt SBPL, Windows Win32 Job Objects | `smc run`, `smc wrap` |
+| **3** | **Zero-Exposure Egress & Vault** | `smc-egress` | Argon2id + XChaCha20-Poly1305 encrypted vault, `smc_ph_*` phantom registry, local ECDSA P-256 `LocalMitmCa`, `HTTPS CONNECT` MITM swap & bidirectional leak redactor | `smc vault set\|list\|rm`, `smc ca export`, auto-wired in `smc run` / `wrap` |
+| **4** | **BLAKE3 Time-Travel & Replay** | `smc-timetravel` | Content-addressed BLAKE3 workspace snapshots, atomic SQLite + WAL checkpoint/rewind, deterministic offline JSONL session replay | `smc snapshot`, `smc rewind`, `smc replay`, `--checkpoint` |
+| **5** | **Semantic MCP Firewall** | `smc-mcp-guard` | Transparent `stdio` JSON-RPC 2.0 proxy, BLAKE3 tool schema rug-pull pinner (`-32010`), Unicode Tag/Bidi steganography & injection filter | `smc mcp proxy` |
+| **6** | **Live Canary Honeypot** | `smc-canary` | Workspace decoy credential files + live `EgressProxy` exfiltration tripwire (`on_tripwire` -> instant `kill_tree()`, exit `11`) | `smc run --canary`, `smc wrap --canary` |
+| **7** | **Cost & Loop Governor** | `smc-governor` | Deterministic LLM USD spend cap, sliding 1-minute token rate limiter, and identical-call loop circuit breaker (exit `12`) | `smc governor check` |
+| **8** | **Idle Process Freeze & WakeProxy** | `smc-freeze` | Cross-OS process suspend/resume (`SIGSTOP`/`SIGCONT`, Windows `NtSuspendProcess` + working-set trim) & transparent TCP wake-on-traffic proxy | `smc service freeze\|wake\|status\|proxy` |
+| **9** | **Signed Merkle Audit Receipts** | `smc-audit` | Append-only BLAKE3 Merkle hash chain with Ed25519 signatures, single-byte tamper detection & JSON / Markdown / **SARIF 2.1.0** export | `smc run --audit`, `smc audit verify\|export` |
+| **10** | **Live Sentinel TUI & Kill-Switch** | `smc-tui` | 60fps `ratatui` live control room, `SessionRegistry` (`0600` ledger), zero-config agent wrappers & sub-5ms process-tree Kill-Switch | `smc sentinel`, `smc kill`, `smc wrap` |
+
+---
+
+## Cross-Platform Sandbox & Freeze Matrix
+
+| Subsystem | Linux (All Distros, Rootless) | macOS (Apple Silicon & Intel) | Windows (10 / 11) |
+| :--- | :--- | :--- | :--- |
+| **Filesystem Isolation** | Landlock LSM (`V1`–`V5` ABI auto-negotiation) + `PR_SET_NO_NEW_PRIVS` | Seatbelt SBPL (`sandbox-exec`) workspace & deny-path profile | Win32 Job Object confinement + policy workspace scoping |
+| **Memory & Process Limits** | `RLIMIT_AS` + dedicated process group (`setpgid` / `killpg`) | Process group (`setpgid` / `killpg`) + Seatbelt rules | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, memory & process caps) |
+| **Egress & HTTPS MITM** | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) |
+| **Idle Freeze / Thaw** | `SIGSTOP` / `SIGCONT` + `/proc/<pid>/stat` state probe | `SIGSTOP` / `SIGCONT` | `NtSuspendProcess` / `NtResumeProcess` + `SetProcessWorkingSetSize` |
+| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) |
+
+---
+
+## Quickstart
+
+### 1. One-Command Install (Tag-Pinned + SHA256-Verified)
+
+**Linux (`x86_64`) & macOS (`arm64`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.sh | bash
+```
+
+**Windows (`x86_64` PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.ps1 | iex
+```
+
+### 2. Build & Install from Source (Rust 1.85+)
+
+```bash
+git clone https://github.com/qira-dev/ShellMind-Cage.git
+cd ShellMind-Cage
+cargo install --path . --locked
+```
+
+This installs both `smc` (short CLI) and `shellmind-cage` into `~/.cargo/bin`.
+
+### 3. Verify Host Capabilities & Initialize a Workspace
+
+```bash
+# Probe OS sandbox, CoW snapshot, process-freeze & vault readiness
+smc doctor
+
+# Generate a fail-closed cage.toml policy (dev | strict | ci | paranoid)
+smc init --preset dev
+smc policy check -f cage.toml
+```
+
+### 4. Wrap an AI Agent or Run Any Command Inside the Cage
+
+```bash
+# Zero-config hardened wrappers (auto-starts EgressProxy, MITM CA & SessionRegistry)
+smc wrap claude --checkpoint --canary --audit session.audit.json
+smc wrap codex --preset strict
+smc wrap cursor --dry-run
+smc wrap openclaw
+
+# Execute any command with pre-run checkpoint, live canary tripwire & signed audit receipt
+smc run --checkpoint --canary --audit run.audit.json -- cargo test
+
+# Export the local ECDSA P-256 Root CA PEM (if configuring external tools manually)
+smc ca export --out ./smc-ca.pem
+```
+
+### 5. Store Encrypted Secrets (Zero-Exposure Phantom Vault)
+
+```bash
+export SMC_VAULT_PASSPHRASE="your-strong-master-passphrase"
+smc vault set openai_key --value "sk-live-..."
+smc vault list
+```
+
+Bind `openai_key` in `cage.toml` under `[[vault.bindings]]` (see [`cage.toml.example`](cage.toml.example)): the caged agent receives only an ephemeral `smc_ph_*` token, while `EgressProxy` swaps the real key solely for authorized `(host, path_prefix, method)` requests and redacts any echoed secret from responses.
+
+### 6. Monitor Live Sessions, Time-Travel, MCP Firewall & Idle-Freeze
+
+```bash
+# Live ratatui Sentinel control room (or single non-interactive snapshot)
+smc sentinel
+smc sentinel --once
+
+# Instant sub-5ms Kill-Switch for one session or all caged process trees
+smc kill --all
+
+# Wrap any stdio MCP server with BLAKE3 schema pinning & Unicode stego filtering
+smc mcp proxy -- npx -y @modelcontextprotocol/server-filesystem .
+
+# Snapshot, diff & rewind workspace files + local SQLite WAL databases
+smc snapshot --label before-refactor
+smc rewind --diff
+smc rewind
+
+# Freeze/wake a local PID or front it with an auto-freeze TCP WakeProxy
+smc service freeze 12345
+smc service wake 12345
+smc service proxy --listen 127.0.0.1:8080 --target 127.0.0.1:11434 --pid 12345 --idle-after 300
+
+# Verify & export cryptographic Ed25519 + BLAKE3 Merkle audit receipts
+smc audit verify run.audit.json
+smc audit export run.audit.json --format sarif --output audit.sarif
+```
+
+---
+
+## CLI Command Reference
+
+| Command | Purpose | Key Flags |
+| :--- | :--- | :--- |
+| `smc init` | Generate canonical `cage.toml` policy | `--preset <dev\|strict\|ci\|paranoid>`, `-o/--output`, `--force` |
+| `smc doctor` | Probe OS sandbox, freeze & path readiness | `--json` |
+| `smc policy check` | Fail-closed `cage.toml` schema validation | `-f/--file <cage.toml>` |
+| `smc run -- <CMD>` | Run command in OS sandbox + live `EgressProxy` + `SessionRegistry` | `-p/--policy`, `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy` |
+| `smc wrap <AGENT>` | Hardened zero-config wrapper (`claude`, `codex`, `cursor`, `openclaw`) | `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy`, `--dry-run` |
+| `smc sentinel` | Launch live `ratatui` Sentinel control room | `--once` (non-interactive snapshot) |
+| `smc kill` | Sub-5ms Kill-Switch terminating caged process trees | `--session <ID>`, `--all` |
+| `smc ca export` | Export local ECDSA P-256 Root CA PEM certificate | `-o/--out <FILE>` |
+| `smc vault <set\|list\|rm>` | Manage Argon2id + XChaCha20-Poly1305 credential vault | `--value`, `--vault <PATH>` (uses `SMC_VAULT_PASSPHRASE`) |
+| `smc mcp proxy -- <CMD>` | Stdio JSON-RPC 2.0 MCP firewall & schema rug-pull pinner | `-p/--policy`, `--preset`, `--auto-approve` |
+| `smc governor check` | Evaluate LLM USD spend, token rate & loop caps | `--model`, `--input-tokens`, `--output-tokens`, `-p/--policy`, `--preset` |
+| `smc service <freeze\|wake\|status\|proxy>` | Suspend/resume idle PIDs or run auto-freeze TCP `WakeProxy` | `--listen`, `--target`, `--pid`, `--idle-after`, `--wake-timeout-ms` |
+| `smc audit <verify\|export>` | Verify Ed25519/BLAKE3 Merkle chain or export receipt | `--format <json\|markdown\|sarif>`, `-o/--output` |
+| `smc snapshot` | Create or list BLAKE3 content-addressed snapshots | `-w/--workspace`, `-l/--label`, `--list` |
+| `smc rewind [STEP_ID]` | Diff or rewind workspace files & SQLite WAL DBs | `-w/--workspace`, `--diff` |
+| `smc replay <SESSION_ID>` | Deterministically replay recorded session offline | `-w/--workspace`, `--until <STEP>`, `--json` |
+
+---
+
+## Policy Schema (`cage.toml`) & Deterministic Exit Codes
+
+See [`cage.toml.example`](cage.toml.example) for a complete annotated configuration. Built-in presets scale containment cleanly from local development to air-gapped CI:
+
+| Preset | Network Default | Default Hosts | Memory / PID Cap | MCP Default |
+| :--- | :--- | :--- | :---: | :---: |
+| `dev` | `deny` | Anthropic, OpenAI, Gemini, GitHub, crates.io | `4096 MB` / `128` | `approve` |
+| `strict` | `deny` | Explicit allowlist only | Hardened | `approve` |
+| `ci` | `deny` | Non-interactive CI allowlist | Hardened | `deny` |
+| `paranoid` | `deny` | Zero outbound hosts | Minimal | `deny` |
+
+Every failure class maps to a **deterministic, scriptable exit code** (verified in [`crates/smc-core/src/error.rs`](crates/smc-core/src/error.rs)):
+
+| Exit Code | Constant | Meaning |
+| :---: | :--- | :--- |
+| **`0`** | `EXIT_OK` | Command completed cleanly with zero violations |
+| **`1`** | `EXIT_RUNTIME_ERR` | General runtime, I/O, or unsupported platform error |
+| **`2`** | `EXIT_POLICY_ERR` | Invalid, missing, or fail-closed `cage.toml` policy error |
+| **`10`** | `EXIT_SANDBOX_VIOLATION` | OS sandbox boundary violation |
+| **`11`** | `EXIT_CANARY_TRIPPED` | Live canary token exfiltration or decoy file tampering detected |
+| **`12`** | `EXIT_GOVERNOR_TRIPPED` | LLM USD budget, token-rate, or identical-loop circuit breaker tripped |
+| **`13`** | `EXIT_KILL_SWITCH` | Session terminated by manual Kill-Switch |
+
+---
+
+## Security & License
+
+- **Security Model & Disclosures:** See [`SECURITY.md`](SECURITY.md).
+- **Contributing & Engineering Standards:** See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`BLUEPRINT.md`](BLUEPRINT.md), and [`ROADMAP.md`](ROADMAP.md).
+- **License:** Released under the [MIT License](LICENSE).
