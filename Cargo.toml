@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/smc-core",
+    "crates/smc-policy",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/qira-dev/ShellMind-Cage"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+directories = "5.0"
+globset = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+
+[package]
+name = "shellmind-cage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox, Phantom-Token Credential Proxy, MCP Firewall, Time-Travel Rollback & Idle-Freeze Runtime"
+
+[[bin]]
+name = "smc"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+smc-core = { path = "crates/smc-core" }
+smc-policy = { path = "crates/smc-policy" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+overflow-checks = true
+codegen-units = 1

@@ -1,0 +1,14 @@
+[package]
+name = "smc-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical cage.toml policy parser, presets, validator, and rule evaluator for ShellMind Cage"
+
+[dependencies]
+globset.workspace = true
+serde.workspace = true
+smc-core = { path = "../smc-core" }
+toml.workspace = true

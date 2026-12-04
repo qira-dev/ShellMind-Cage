@@ -1,0 +1,13 @@
+[package]
+name = "smc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core shared types, exit codes, cross-platform traits, paths, and host diagnostics for ShellMind Cage"
+
+[dependencies]
+directories.workspace = true
+serde.workspace = true
+thiserror.workspace = true
