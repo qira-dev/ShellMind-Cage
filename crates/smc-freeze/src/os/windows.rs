@@ -1,5 +1,6 @@
 use smc_core::{Result, SmcError};
 use std::collections::HashSet;
+use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -14,17 +15,17 @@ fn frozen_set() -> &'static Mutex<HashSet<u32>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn resolve_ntdll_fn(name: &[u8]) -> Result<NtSuspendOrResumeFn> {
-    // SAFETY: `ntdll.dll` is always loaded in every Win32 process; `name` is NUL-terminated.
+fn resolve_ntdll_fn(name: &CStr) -> Result<NtSuspendOrResumeFn> {
+    // SAFETY: `ntdll.dll` is loaded in every Win32 process and `name` is a valid C string.
     unsafe {
-        let hmod = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        let hmod = GetModuleHandleA(c"ntdll.dll".as_ptr().cast::<u8>());
         if hmod.is_null() {
             return Err(SmcError::Runtime("failed to locate ntdll.dll".into()));
         }
-        let proc = GetProcAddress(hmod, name.as_ptr()).ok_or_else(|| {
+        let proc = GetProcAddress(hmod, name.as_ptr().cast::<u8>()).ok_or_else(|| {
             SmcError::Unsupported(format!(
                 "ntdll export {:?} unavailable",
-                String::from_utf8_lossy(name)
+                name.to_string_lossy()
             ))
         })?;
         Ok(std::mem::transmute::<
@@ -35,7 +36,7 @@ fn resolve_ntdll_fn(name: &[u8]) -> Result<NtSuspendOrResumeFn> {
 }
 
 pub(crate) fn freeze(pid: u32) -> Result<()> {
-    let nt_suspend = resolve_ntdll_fn(b"NtSuspendProcess\0")?;
+    let nt_suspend = resolve_ntdll_fn(c"NtSuspendProcess")?;
     // SAFETY: Opens target process with suspend + quota rights, suspends it, trims working set, and closes handle.
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA, 0, pid);
@@ -43,7 +44,6 @@ pub(crate) fn freeze(pid: u32) -> Result<()> {
             return Err(SmcError::Io(std::io::Error::last_os_error()));
         }
         let status = nt_suspend(h);
-        // Best-effort working-set memory trim while frozen
         let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
         CloseHandle(h);
         if status != 0 {
@@ -59,7 +59,7 @@ pub(crate) fn freeze(pid: u32) -> Result<()> {
 }
 
 pub(crate) fn thaw(pid: u32) -> Result<()> {
-    let nt_resume = resolve_ntdll_fn(b"NtResumeProcess\0")?;
+    let nt_resume = resolve_ntdll_fn(c"NtResumeProcess")?;
     // SAFETY: Opens target process with suspend/resume rights, resumes it, and closes handle.
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
