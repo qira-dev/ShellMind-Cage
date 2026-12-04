@@ -15,6 +15,7 @@ use smc_mcp_guard::McpFirewall;
 use smc_policy::{CagePolicy, PolicyPreset};
 use smc_sandbox::NativeSandbox;
 use smc_timetravel::{SessionPlayer, TimeTravelStore};
+use smc_tui::{render_snapshot_text, run_sentinel_tui, KillSwitch, SessionRegistry};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -57,6 +58,44 @@ enum ExportFormat {
     Sarif,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WrapAgent {
+    Claude,
+    Codex,
+    Cursor,
+    Openclaw,
+}
+
+impl WrapAgent {
+    fn binary_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Openclaw => "openclaw",
+        }
+    }
+
+    fn allowed_hosts(self) -> Vec<String> {
+        match self {
+            Self::Claude => vec!["api.anthropic.com".into(), "github.com".into()],
+            Self::Codex => vec!["api.openai.com".into(), "github.com".into()],
+            Self::Cursor => vec![
+                "api2.cursor.sh".into(),
+                "api.anthropic.com".into(),
+                "api.openai.com".into(),
+                "github.com".into(),
+            ],
+            Self::Openclaw => vec![
+                "api.anthropic.com".into(),
+                "api.openai.com".into(),
+                "generativelanguage.googleapis.com".into(),
+                "github.com".into(),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Generate a canonical cage.toml policy file for this workspace
@@ -93,11 +132,40 @@ enum Commands {
         checkpoint: bool,
         #[arg(long)]
         canary: bool,
-        /// Write an Ed25519-signed BLAKE3 Merkle audit receipt for this run
         #[arg(long)]
         audit: Option<PathBuf>,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+
+    /// Zero-config hardened wrapper for popular AI coding agents
+    Wrap {
+        #[arg(value_enum)]
+        agent: WrapAgent,
+        #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
+        preset: PresetArg,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        /// Print resolved wrapper plan without executing the agent binary
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Launch the live ratatui Sentinel control room (or print snapshot with --once)
+    Sentinel {
+        /// Print a single non-interactive snapshot and exit
+        #[arg(long)]
+        once: bool,
+    },
+
+    /// Instant sub-5ms Kill-Switch terminating caged process trees
+    Kill {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 
     /// Manage the Argon2id + XChaCha20-Poly1305 encrypted credential vault
@@ -228,9 +296,9 @@ enum ServiceAction {
 
 #[derive(Debug, Subcommand)]
 enum AuditAction {
-    /// Verify BLAKE3 Merkle chain and Ed25519 signatures of an audit receipt
-    Verify { file: PathBuf },
-    /// Export an audit receipt as JSON, Markdown, or SARIF 2.1.0
+    Verify {
+        file: PathBuf,
+    },
     Export {
         file: PathBuf,
         #[arg(short, long, value_enum, default_value_t = ExportFormat::Markdown)]
@@ -422,6 +490,68 @@ fn run(cli: Cli) -> Result<i32> {
                 return Err(err);
             }
             Ok(exit_code)
+        }
+        Commands::Wrap {
+            agent,
+            preset,
+            workspace,
+            dry_run,
+            args,
+        } => {
+            let ws = resolve_workspace(workspace)?;
+            let mut effective = CagePolicy::from_preset(preset.into());
+            effective.network.allow_hosts = agent.allowed_hosts();
+            let bin = agent.binary_name();
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "agent": bin,
+                        "preset": format!("{:?}", effective.meta.preset),
+                        "workspace": ws,
+                        "allow_hosts": effective.network.allow_hosts,
+                        "args": args,
+                    }))
+                    .map_err(|e| SmcError::Runtime(e.to_string()))?
+                );
+                return Ok(EXIT_OK);
+            }
+            let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
+            let spec = SpawnSpec {
+                program: PathBuf::from(bin),
+                args,
+                workspace: ws,
+                env: BTreeMap::new(),
+                max_memory_mb: Some(effective.sandbox.max_memory_mb),
+                max_pids: Some(effective.sandbox.max_pids),
+            };
+            let status = sandbox.run_and_wait(&spec)?;
+            Ok(status.code().unwrap_or(1))
+        }
+        Commands::Sentinel { once } => {
+            let registry = SessionRegistry::default_store()?;
+            if once {
+                print!("{}", render_snapshot_text(&registry));
+                Ok(EXIT_OK)
+            } else {
+                run_sentinel_tui(registry)?;
+                Ok(EXIT_OK)
+            }
+        }
+        Commands::Kill { session, all } => {
+            let registry = SessionRegistry::default_store()?;
+            let ks = KillSwitch::new(registry);
+            let report = if all || session.is_none() {
+                ks.kill_all()?
+            } else {
+                ks.kill_session(session.as_deref().unwrap_or_default())?
+            };
+            println!(
+                "KILL-SWITCH: terminated {} session(s) in {}ms",
+                report.killed_sessions.len(),
+                report.elapsed_ms
+            );
+            Ok(EXIT_OK)
         }
         Commands::Vault { action } => {
             let pass = vault_passphrase()?;

@@ -11,6 +11,7 @@ members = [
     "crates/smc-governor",
     "crates/smc-freeze",
     "crates/smc-audit",
+    "crates/smc-tui",
 ]
 
 [workspace.package]
@@ -26,14 +27,17 @@ base64 = "0.22"
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
 directories = "5.0"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 globset = "0.4"
 landlock = "0.4"
 libc = "0.2"
 rand = "0.8"
+ratatui = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sysinfo = "0.33"
 thiserror = "2.0"
 toml = "0.8"
 walkdir = "2.5"
@@ -41,8 +45,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
-    "Win32_System_Threading",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
 ] }
 zeroize = { version = "1.8", features = ["derive"] }
 
@@ -72,6 +76,7 @@ smc-mcp-guard = { path = "crates/smc-mcp-guard" }
 smc-policy = { path = "crates/smc-policy" }
 smc-sandbox = { path = "crates/smc-sandbox" }
 smc-timetravel = { path = "crates/smc-timetravel" }
+smc-tui = { path = "crates/smc-tui" }
 
 [profile.release]
 opt-level = 3

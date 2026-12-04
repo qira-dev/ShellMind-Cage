@@ -1,0 +1,18 @@
+[package]
+name = "smc-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Live ratatui sentinel dashboard, active session ledger, and sub-5ms instant kill-switch for ShellMind Cage"
+
+[dependencies]
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smc-core = { path = "../smc-core" }
+smc-policy = { path = "../smc-policy" }
+smc-sandbox = { path = "../smc-sandbox" }
+sysinfo.workspace = true
