@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand, ValueEnum};
+use smc_canary::CanaryTrap;
 use smc_core::{
     probe_host_capabilities, Result, SmcError, SmcPaths, SnapshotBackend, SnapshotId, SpawnSpec,
     EXIT_OK,
 };
 use smc_egress::EncryptedVault;
+use smc_governor::SessionGovernor;
 use smc_mcp_guard::McpFirewall;
 use smc_policy::{CagePolicy, PolicyPreset};
 use smc_sandbox::NativeSandbox;
@@ -79,6 +81,9 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(long)]
         checkpoint: bool,
+        /// Plant honeypot canary files before run and verify integrity on exit
+        #[arg(long)]
+        canary: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -93,6 +98,12 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpAction,
+    },
+
+    /// Evaluate LLM token/cost budgets against cage.toml governor limits
+    Governor {
+        #[command(subcommand)]
+        action: GovernorAction,
     },
 
     /// Create or list BLAKE3 content-addressed time-travel snapshots
@@ -156,17 +167,32 @@ enum VaultAction {
 
 #[derive(Debug, Subcommand)]
 enum McpAction {
-    /// Proxy a stdio MCP server with tool policy, rug-pull detection, and stego filtering
     Proxy {
         #[arg(short, long)]
         policy: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
         preset: PresetArg,
-        /// Auto-approve tools whose policy action is `approve`
         #[arg(long)]
         auto_approve: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         server_cmd: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GovernorAction {
+    /// Simulate or check an LLM usage event against session USD & rate caps
+    Check {
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        input_tokens: u64,
+        #[arg(long)]
+        output_tokens: u64,
+        #[arg(short, long)]
+        policy: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
+        preset: PresetArg,
     },
 }
 
@@ -276,6 +302,7 @@ fn run(cli: Cli) -> Result<i32> {
             preset,
             workspace,
             checkpoint,
+            canary,
             cmd,
         } => {
             let effective = load_effective_policy(policy.as_ref(), preset)?;
@@ -286,6 +313,11 @@ fn run(cli: Cli) -> Result<i32> {
                 let _ = store.prune(effective.timetravel.max_snapshots);
                 eprintln!("[smc] checkpoint saved: {}", snap.0);
             }
+            let trap = if canary {
+                Some(CanaryTrap::plant(&ws, &effective.canary)?)
+            } else {
+                None
+            };
             let sandbox = NativeSandbox::from_policy(&effective, Some(&ws));
             let spec = SpawnSpec {
                 program: PathBuf::from(&cmd[0]),
@@ -296,6 +328,11 @@ fn run(cli: Cli) -> Result<i32> {
                 max_pids: Some(effective.sandbox.max_pids),
             };
             let status = sandbox.run_and_wait(&spec)?;
+            if let Some(t) = &trap {
+                if let Some(alert) = t.check_integrity() {
+                    return Err(SmcError::CanaryTriggered(alert.detail));
+                }
+            }
             Ok(status.code().unwrap_or(1))
         }
         Commands::Vault { action } => {
@@ -345,6 +382,24 @@ fn run(cli: Cli) -> Result<i32> {
                 let effective = load_effective_policy(policy.as_ref(), preset)?;
                 let fw = McpFirewall::new(effective, auto_approve);
                 fw.run_stdio_proxy(&server_cmd)
+            }
+        },
+        Commands::Governor { action } => match action {
+            GovernorAction::Check {
+                model,
+                input_tokens,
+                output_tokens,
+                policy,
+                preset,
+            } => {
+                let effective = load_effective_policy(policy.as_ref(), preset)?;
+                let mut gov = SessionGovernor::new(effective.governor);
+                let stats = gov.record_llm_usage(&model, input_tokens, output_tokens)?;
+                println!(
+                    "OK: model={model} cost=${:.4} tokens_1m={}",
+                    stats.total_cost_usd, stats.tokens_last_minute
+                );
+                Ok(EXIT_OK)
             }
         },
         Commands::Snapshot {

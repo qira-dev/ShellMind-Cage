@@ -654,8 +654,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
+ "smc-canary",
  "smc-core",
  "smc-egress",
+ "smc-governor",
  "smc-mcp-guard",
  "smc-policy",
  "smc-sandbox",
@@ -667,6 +669,17 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "smc-canary"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rand",
+ "serde",
+ "smc-core",
+ "smc-policy",
+]
 
 [[package]]
 name = "smc-core"
@@ -690,6 +703,16 @@ dependencies = [
  "smc-core",
  "smc-policy",
  "zeroize",
+]
+
+[[package]]
+name = "smc-governor"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "smc-core",
+ "smc-policy",
 ]
 
 [[package]]

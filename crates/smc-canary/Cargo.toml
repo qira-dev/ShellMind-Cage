@@ -1,0 +1,15 @@
+[package]
+name = "smc-canary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Honeypot decoy canary files and exfiltration tripwire engine for ShellMind Cage"
+
+[dependencies]
+blake3.workspace = true
+rand.workspace = true
+serde.workspace = true
+smc-core = { path = "../smc-core" }
+smc-policy = { path = "../smc-policy" }

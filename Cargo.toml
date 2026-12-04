@@ -7,6 +7,8 @@ members = [
     "crates/smc-egress",
     "crates/smc-timetravel",
     "crates/smc-mcp-guard",
+    "crates/smc-canary",
+    "crates/smc-governor",
 ]
 
 [workspace.package]
@@ -56,8 +58,10 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
+smc-canary = { path = "crates/smc-canary" }
 smc-core = { path = "crates/smc-core" }
 smc-egress = { path = "crates/smc-egress" }
+smc-governor = { path = "crates/smc-governor" }
 smc-mcp-guard = { path = "crates/smc-mcp-guard" }
 smc-policy = { path = "crates/smc-policy" }
 smc-sandbox = { path = "crates/smc-sandbox" }
