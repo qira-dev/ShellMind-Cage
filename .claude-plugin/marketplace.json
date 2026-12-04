@@ -1,0 +1,35 @@
+{
+  "name": "shellmind-cage",
+  "owner": {
+    "name": "Qira-Dev",
+    "url": "https://github.com/qira-dev/ShellMind-Cage"
+  },
+  "metadata": {
+    "description": "ShellMind Cage zero-trust AI agent sandbox runtime plugin with read-only MCP tools, PreToolUse auto-checkpoint & security hooks, subagents, slash commands, and agent operating skills"
+  },
+  "plugins": [
+    {
+      "name": "shellmind-cage",
+      "source": "./",
+      "description": "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox, Phantom-Token HTTPS MITM Proxy, MCP Firewall, BLAKE3 Time-Travel Checkpoints, Live Canary Tripwire, Ed25519 Merkle Audit & Read-Only MCP Server.",
+      "version": "2.1.0",
+      "author": {
+        "name": "Qira-Dev",
+        "url": "https://github.com/qira-dev/ShellMind-Cage"
+      },
+      "homepage": "https://github.com/qira-dev/ShellMind-Cage",
+      "repository": "https://github.com/qira-dev/ShellMind-Cage",
+      "license": "MIT",
+      "category": "security",
+      "keywords": [
+        "ai-agent",
+        "sandbox",
+        "zero-trust",
+        "mcp",
+        "landlock",
+        "time-travel",
+        "rust"
+      ]
+    }
+  ]
+}

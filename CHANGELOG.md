@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0 — 2026-12-04
+
+Full AI-agent ecosystem release + end-to-end runtime integration hardening for **ShellMind Cage (`smc`)**.
+
+### Added
+- **Read-Only & Safe-Checkpoint MCP Server (`smc mcp serve` + `.mcp.json`):** Full stdio JSON-RPC 2.0 MCP server (`protocolVersion: 2025-06-18`) exposing 8 annotated tools (`cage_doctor`, `cage_policy_summary`, `cage_snapshot`, `cage_snapshots_list`, `cage_diff`, `cage_sessions`, `cage_audit_verify`, `cage_governor_check`) with zero privilege escalation (`vault`, `kill`, `rewind`, and policy writes intentionally excluded).
+- **Native Pure-Rust Lifecycle Hooks (`smc hook pre-tool` & `smc hook session-start` + `hooks/hooks.json`):** Cross-OS Claude Code & Cursor hooks that block sensitive credential/canary paths and catastrophic shell commands via official `hookSpecificOutput.permissionDecision = "deny"` JSON, auto-create BLAKE3 time-travel checkpoints before mutating tools, and inject active `cage.toml` & phantom-token context at session start.
+- **Claude Code Plugin & Marketplace Package (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`):** One-command plugin bundling the MCP server, hooks, 2 specialized subagents (`agents/cage-auditor.md`, `agents/cage-timetravel.md`), 4 slash commands (`commands/cage-status.md`, `cage-snapshot.md`, `cage-diff.md`, `cage-audit.md`), and 2 agent skills (`skills/shellmind-cage/SKILL.md`, `skills/cage-checkpoint/SKILL.md`).
+- **Live End-to-End Runtime Wiring:** Auto-started `EgressProxy` + ECDSA P-256 `LocalMitmCa` (`HTTPS CONNECT` MITM phantom-token swap & echoed secret redaction), `smc ca export`, live `SessionRegistry` auto-registration in `smc run`/`smc wrap`, real-time canary exfiltration tripwire (`on_tripwire` -> `kill_tree()`, exit `11`), and `smc service proxy` (`WakeProxy` CLI).
+- **Installers & Repository Polish:** Dark/light SVG wordmarks, tag-pinned SHA256-verified `install.sh` & `install.ps1`, `cage.toml.example`, `SECURITY.md`, and `CONTRIBUTING.md`.
+
 ## v1.0.0 — 2026-12-04
 
 Initial cross-platform production release of **ShellMind Cage (`smc`)** — a single pure-Rust binary consolidating 10 core runtime security and local-ops pillars across **Linux** (all major distros, rootless), **macOS** (Apple Silicon & Intel), and **Windows** (10/11).

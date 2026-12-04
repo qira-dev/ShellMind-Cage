@@ -1,0 +1,32 @@
+{
+  "name": "shellmind-cage",
+  "version": "2.1.0",
+  "description": "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox (Linux Landlock, macOS Seatbelt, Windows Job Objects), Phantom-Token HTTPS MITM Proxy, MCP Firewall, BLAKE3 Time-Travel Checkpoints, Live Canary Tripwire, Idle-Freeze WakeProxy, Ed25519 Merkle Audit & Read-Only MCP Server.",
+  "author": {
+    "name": "Qira-Dev",
+    "url": "https://github.com/qira-dev/ShellMind-Cage"
+  },
+  "homepage": "https://github.com/qira-dev/ShellMind-Cage",
+  "repository": "https://github.com/qira-dev/ShellMind-Cage",
+  "license": "MIT",
+  "keywords": [
+    "ai-agent",
+    "sandbox",
+    "zero-trust",
+    "security",
+    "mcp",
+    "landlock",
+    "seatbelt",
+    "time-travel",
+    "rust"
+  ],
+  "skills": [
+    "./skills/"
+  ],
+  "agents": [
+    "./agents/"
+  ],
+  "commands": [
+    "./commands/"
+  ]
+}

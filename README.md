@@ -19,7 +19,7 @@
 [![MCP Firewall](https://img.shields.io/badge/MCP-JSON--RPC_2.0_Schema_Pinning-purple.svg)](#the-10-pillar-zero-trust-runtime)
 [![Audit](https://img.shields.io/badge/Audit-Ed25519_%2B_BLAKE3_Merkle_%7C_SARIF_2.1.0-informational.svg)](#the-10-pillar-zero-trust-runtime)
 
-[**Architecture**](#system-architecture) · [**10-Pillar Runtime**](#the-10-pillar-zero-trust-runtime) · [**OS Sandbox Matrix**](#cross-platform-sandbox--freeze-matrix) · [**Quickstart**](#quickstart) · [**CLI Reference (16 Commands)**](#cli-command-reference) · [**Policy & Exit Codes**](#policy-schema-cagetoml--deterministic-exit-codes) · [**Blueprint**](BLUEPRINT.md)
+[**Architecture**](#system-architecture) · [**10-Pillar Runtime**](#the-10-pillar-zero-trust-runtime) · [**AI Plugin, MCP, Hooks & Subagents**](#ai-agent-ecosystem-claude-code-plugin-mcp-hooks-subagents--skills) · [**OS Sandbox Matrix**](#cross-platform-sandbox--freeze-matrix) · [**Quickstart**](#quickstart) · [**CLI Reference (17 Commands)**](#cli-command-reference) · [**Policy & Exit Codes**](#policy-schema-cagetoml--deterministic-exit-codes)
 
 </div>
 
@@ -144,6 +144,43 @@ ShellMind Cage is architected as **11 focused, independently tested Rust crates*
 
 ---
 
+## AI Agent Ecosystem: Claude Code Plugin, MCP, Hooks, Subagents & Skills
+
+ShellMind Cage enforces a strict **zero-trust split**: the human operator controls the cage from the outside (`smc wrap`, `smc vault`, `smc kill`, `smc rewind`), while the AI agent receives a **read-only + safe-checkpoint plugin** so it understands its boundaries, takes automatic backups before risky edits, and never attempts to touch forbidden credentials or bypass `403 SMC-BLOCKED` egress rules.
+
+### Install as a Claude Code Plugin (One Command)
+
+```bash
+# Inside Claude Code (v2.1+):
+/plugin marketplace add qira-dev/ShellMind-Cage
+/plugin install shellmind-cage@shellmind-cage
+```
+
+Or connect any MCP-compatible client (**Cursor, Windsurf, Codex, OpenClaw, AntiGravity**) using [`.mcp.json`](.mcp.json):
+
+```json
+{
+  "mcpServers": {
+    "shellmind-cage": {
+      "command": "smc",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+### Bundled Plugin Components
+
+| Component | Location | What It Provides |
+| :--- | :--- | :--- |
+| **Read-Only + Safe-Checkpoint MCP Server** | `smc mcp serve` ([`.mcp.json`](.mcp.json)) | 8 annotated JSON-RPC 2.0 tools (`cage_doctor`, `cage_policy_summary`, `cage_snapshot`, `cage_snapshots_list`, `cage_diff`, `cage_sessions`, `cage_audit_verify`, `cage_governor_check`). Intentionally excludes `vault`, `kill`, `rewind`, and policy writes. |
+| **Native Pure-Rust Lifecycle Hooks** | [`hooks/hooks.json`](hooks/hooks.json) | `SessionStart` (`smc hook session-start`) injects active `cage.toml` & `smc_ph_*` context; `PreToolUse` (`smc hook pre-tool`) blocks `~/.ssh`, `~/.aws`, canary decoys, and `rm -rf /` via `permissionDecision: "deny"` and auto-creates BLAKE3 checkpoints before mutating edits. |
+| **Specialized Subagents** | [`agents/`](agents/) | `cage-auditor` (read-only sandbox, policy & Ed25519 Merkle receipt auditor) and `cage-timetravel` (snapshot delta investigator & rollback guide). |
+| **Slash Commands** | [`commands/`](commands/) | `/shellmind-cage:cage-status`, `/shellmind-cage:cage-snapshot`, `/shellmind-cage:cage-diff`, `/shellmind-cage:cage-audit`. |
+| **Agent Skills** | [`skills/`](skills/) | [`shellmind-cage`](skills/shellmind-cage/SKILL.md) (phantom-token & egress operating manual) and [`cage-checkpoint`](skills/cage-checkpoint/SKILL.md) (safe multi-file refactor workflow). |
+
+---
+
 ## Cross-Platform Sandbox & Freeze Matrix
 
 | Subsystem | Linux (All Distros, Rootless) | macOS (Apple Silicon & Intel) | Windows (10 / 11) |
@@ -152,7 +189,7 @@ ShellMind Cage is architected as **11 focused, independently tested Rust crates*
 | **Memory & Process Limits** | `RLIMIT_AS` + dedicated process group (`setpgid` / `killpg`) | Process group (`setpgid` / `killpg`) + Seatbelt rules | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, memory & process caps) |
 | **Egress & HTTPS MITM** | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) |
 | **Idle Freeze / Thaw** | `SIGSTOP` / `SIGCONT` + `/proc/<pid>/stat` state probe | `SIGSTOP` / `SIGCONT` | `NtSuspendProcess` / `NtResumeProcess` + `SetProcessWorkingSetSize` |
-| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `37/37` tests) |
+| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) |
 
 ---
 
@@ -262,7 +299,8 @@ smc audit export run.audit.json --format sarif --output audit.sarif
 | `smc kill` | Sub-5ms Kill-Switch terminating caged process trees | `--session <ID>`, `--all` |
 | `smc ca export` | Export local ECDSA P-256 Root CA PEM certificate | `-o/--out <FILE>` |
 | `smc vault <set\|list\|rm>` | Manage Argon2id + XChaCha20-Poly1305 credential vault | `--value`, `--vault <PATH>` (uses `SMC_VAULT_PASSPHRASE`) |
-| `smc mcp proxy -- <CMD>` | Stdio JSON-RPC 2.0 MCP firewall & schema rug-pull pinner | `-p/--policy`, `--preset`, `--auto-approve` |
+| `smc mcp <proxy\|serve>` | Stdio MCP firewall (`proxy`) or read-only Cage MCP server (`serve`) | `-p/--policy`, `--preset`, `--auto-approve`, `-w/--workspace` |
+| `smc hook <pre-tool\|session-start>` | Pure-Rust Claude Code / Cursor lifecycle hooks | Reads hook JSON from stdin, emits `hookSpecificOutput` JSON |
 | `smc governor check` | Evaluate LLM USD spend, token rate & loop caps | `--model`, `--input-tokens`, `--output-tokens`, `-p/--policy`, `--preset` |
 | `smc service <freeze\|wake\|status\|proxy>` | Suspend/resume idle PIDs or run auto-freeze TCP `WakeProxy` | `--listen`, `--target`, `--pid`, `--idle-after`, `--wake-timeout-ms` |
 | `smc audit <verify\|export>` | Verify Ed25519/BLAKE3 Merkle chain or export receipt | `--format <json\|markdown\|sarif>`, `-o/--output` |

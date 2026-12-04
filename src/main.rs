@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod hooks;
+mod mcp_server;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use smc_audit::{AuditEventKind, AuditReceipt, MerkleAuditLog};
@@ -204,10 +207,16 @@ enum Commands {
         action: VaultAction,
     },
 
-    /// Wrap any stdio MCP server with the semantic MCP protocol firewall
+    /// Wrap any stdio MCP server with the semantic MCP protocol firewall, or run the read-only Cage MCP server
     Mcp {
         #[command(subcommand)]
         action: McpAction,
+    },
+
+    /// Native Claude Code / Cursor lifecycle hooks (PreToolUse & SessionStart)
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
     },
 
     /// Evaluate LLM token/cost budgets against cage.toml governor limits
@@ -298,6 +307,7 @@ enum VaultAction {
 
 #[derive(Debug, Subcommand)]
 enum McpAction {
+    /// Wrap an external stdio MCP server with BLAKE3 schema pinning & Unicode stego filtering
     Proxy {
         #[arg(short, long)]
         policy: Option<PathBuf>,
@@ -308,6 +318,19 @@ enum McpAction {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         server_cmd: Vec<String>,
     },
+    /// Run ShellMind Cage's own read-only & safe-checkpoint stdio JSON-RPC 2.0 MCP server
+    Serve {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HookAction {
+    /// Claude Code / Cursor PreToolUse hook: blocks sensitive paths/destructive ops & auto-checkpoints
+    PreTool,
+    /// Claude Code SessionStart hook: injects active cage.toml boundaries & phantom-token context
+    SessionStart,
 }
 
 #[derive(Debug, Subcommand)]
@@ -879,6 +902,11 @@ fn run(cli: Cli) -> Result<i32> {
                 let fw = McpFirewall::new(effective, auto_approve);
                 fw.run_stdio_proxy(&server_cmd)
             }
+            McpAction::Serve { workspace } => mcp_server::run_stdio_server(workspace),
+        },
+        Commands::Hook { action } => match action {
+            HookAction::PreTool => hooks::run_pre_tool_hook(),
+            HookAction::SessionStart => hooks::run_session_start_hook(),
         },
         Commands::Governor { action } => match action {
             GovernorAction::Check {
