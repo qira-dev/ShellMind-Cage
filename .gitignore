@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local ShellMind Cage runtime state & vault files
+.smc/
+*.smc-vault
+*.smc-audit
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
