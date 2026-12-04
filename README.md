@@ -1,6 +1,8 @@
 # ShellMind Cage (`smc`)
 
-**Zero-Trust AI Agent Runtime, Phantom-Token Credential Proxy, MCP Firewall, Time-Travel Rollback Engine, and Idle-Freeze Micro-Runtime — in a single pure-Rust cross-platform binary.**
+[![CI](https://github.com/qira-dev/ShellMind-Cage/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Cage/actions/workflows/ci.yml)
+
+**Zero-Trust AI Agent Runtime, Phantom-Token Credential Proxy, MCP Firewall, Time-Travel Rollback Engine, Canary Tripwire, Cost Circuit Breaker, and Idle-Freeze Micro-Runtime — in a single pure-Rust cross-platform binary.**
 
 > Runs natively on **Linux** (Ubuntu, Debian, AlmaLinux, RHEL, Fedora, Arch — rootless), **macOS** (Apple Silicon & Intel), and **Windows** (10/11). Zero Docker daemon, zero Python, zero Node.js required.
 
@@ -21,7 +23,8 @@
 
 - [Master Architectural Blueprint](BLUEPRINT.md)
 - [10-Phase Engineering Roadmap](ROADMAP.md)
+- [Multi-Agent Engineering Constitution](AGENTS.md)
 
 ## Status
 
-Architecture and 10-phase roadmap locked. Implementation begins at **Phase 1**.
+Phase 0 (Governance, Spec & 3-OS CI) completed. Implementation begins at **Phase 1**.
