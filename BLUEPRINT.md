@@ -1,6 +1,6 @@
 # ShellMind Cage (`smc`) — Master Architectural Blueprint
 
-**Version:** 0.2.0-spec (Multi-Agent Execution Ready)  
+**Version:** 1.0.0 (Production Release)  
 **Stack:** 100% Pure Rust (`rustc` stable 1.85+, zero Python, zero Node.js, zero Docker daemon; minimal OS-native C/Win32/Darwin FFI strictly isolated inside `smc-sandbox` and `smc-freeze`)  
 **Targets:** Cross-Platform Single Static Binary — **Linux** (Ubuntu, Debian, AlmaLinux, RHEL, Fedora, Arch — rootless, distro-independent), **macOS** (Apple Silicon `arm64` & `x86_64`), **Windows** (10/11 `x86_64` & `arm64`)  
 **Binary Name:** `smc` (`shellmind-cage`)  

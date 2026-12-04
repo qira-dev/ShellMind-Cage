@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-cage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -1181,7 +1181,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smc-audit"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "blake3",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "smc-canary"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "rand",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "smc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "directories",
  "serde",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "smc-egress"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "base64",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "smc-freeze"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "smc-core",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "smc-governor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "smc-mcp-guard"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "smc-policy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "globset",
  "serde",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "smc-sandbox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "landlock",
  "libc",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "smc-timetravel"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "smc-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossterm",
  "ratatui",
