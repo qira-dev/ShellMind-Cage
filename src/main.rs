@@ -6,6 +6,7 @@ use smc_core::{
     EXIT_OK,
 };
 use smc_egress::EncryptedVault;
+use smc_mcp_guard::McpFirewall;
 use smc_policy::{CagePolicy, PolicyPreset};
 use smc_sandbox::NativeSandbox;
 use smc_timetravel::{SessionPlayer, TimeTravelStore};
@@ -76,7 +77,6 @@ enum Commands {
         preset: PresetArg,
         #[arg(short, long)]
         workspace: Option<PathBuf>,
-        /// Take a pre-run time-travel snapshot before spawning the command
         #[arg(long)]
         checkpoint: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -87,6 +87,12 @@ enum Commands {
     Vault {
         #[command(subcommand)]
         action: VaultAction,
+    },
+
+    /// Wrap any stdio MCP server with the semantic MCP protocol firewall
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
 
     /// Create or list BLAKE3 content-addressed time-travel snapshots
@@ -101,11 +107,9 @@ enum Commands {
 
     /// Rewind workspace files & local SQLite DBs to a previous snapshot
     Rewind {
-        /// Snapshot ID to restore (defaults to latest snapshot)
         step_id: Option<String>,
         #[arg(short, long)]
         workspace: Option<PathBuf>,
-        /// Preview file deltas without modifying workspace files
         #[arg(long)]
         diff: bool,
     },
@@ -147,6 +151,22 @@ enum VaultAction {
         name: String,
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Proxy a stdio MCP server with tool policy, rug-pull detection, and stego filtering
+    Proxy {
+        #[arg(short, long)]
+        policy: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = PresetArg::Dev)]
+        preset: PresetArg,
+        /// Auto-approve tools whose policy action is `approve`
+        #[arg(long)]
+        auto_approve: bool,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        server_cmd: Vec<String>,
     },
 }
 
@@ -315,6 +335,18 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Commands::Mcp { action } => match action {
+            McpAction::Proxy {
+                policy,
+                preset,
+                auto_approve,
+                server_cmd,
+            } => {
+                let effective = load_effective_policy(policy.as_ref(), preset)?;
+                let fw = McpFirewall::new(effective, auto_approve);
+                fw.run_stdio_proxy(&server_cmd)
+            }
+        },
         Commands::Snapshot {
             workspace,
             label,

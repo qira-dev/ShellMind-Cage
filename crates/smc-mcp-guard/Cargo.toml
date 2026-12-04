@@ -1,0 +1,15 @@
+[package]
+name = "smc-mcp-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Transparent MCP protocol firewall with per-tool policy enforcement, BLAKE3 schema rug-pull detection, and Unicode stego / indirect prompt-injection filtering"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smc-core = { path = "../smc-core" }
+smc-policy = { path = "../smc-policy" }

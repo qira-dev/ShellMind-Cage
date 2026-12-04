@@ -656,6 +656,7 @@ dependencies = [
  "serde_json",
  "smc-core",
  "smc-egress",
+ "smc-mcp-guard",
  "smc-policy",
  "smc-sandbox",
  "smc-timetravel",
@@ -689,6 +690,17 @@ dependencies = [
  "smc-core",
  "smc-policy",
  "zeroize",
+]
+
+[[package]]
+name = "smc-mcp-guard"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "smc-core",
+ "smc-policy",
 ]
 
 [[package]]

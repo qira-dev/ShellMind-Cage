@@ -6,6 +6,7 @@ members = [
     "crates/smc-sandbox",
     "crates/smc-egress",
     "crates/smc-timetravel",
+    "crates/smc-mcp-guard",
 ]
 
 [workspace.package]
@@ -57,6 +58,7 @@ clap.workspace = true
 serde_json.workspace = true
 smc-core = { path = "crates/smc-core" }
 smc-egress = { path = "crates/smc-egress" }
+smc-mcp-guard = { path = "crates/smc-mcp-guard" }
 smc-policy = { path = "crates/smc-policy" }
 smc-sandbox = { path = "crates/smc-sandbox" }
 smc-timetravel = { path = "crates/smc-timetravel" }
