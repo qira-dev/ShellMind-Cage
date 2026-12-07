@@ -1,108 +1,70 @@
-# ShellMind Cage (`smc`) — Phased Engineering Roadmap
+# ShellMind Cage (`smc`) — Master Phased Engineering Roadmap
 
-**Target:** Cross-Platform Single Rust Binary (`Linux` all distros, `macOS` ARM64/x86_64, `Windows` 10/11)  
-**CI Gate (Mandatory on Every Push & PR):** `.github/workflows/ci.yml` must pass green across **`ubuntu-latest`**, **`macos-latest`**, and **`windows-latest`** (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
+**Current Release:** `v2.1.0` (`https://github.com/qira-dev/ShellMind-Cage/releases/tag/v2.1.0`) — 40/40 tests passing, 4/4 CI green (`ubuntu-latest`, `macos-latest`, `windows-latest`, `Repo & Spec Hygiene`).  
+**Execution Playbook:** Every phase below maps 1-to-1 to exact file-level specs, data structures, edge cases, and acceptance tests in **[`PLANNING.md`](PLANNING.md)**.  
+**Mandatory CI Gate (Every Phase):** `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --all-targets` + `smg scan . --deep-audit` (`0` findings in `src/` & `crates/`) + 3-OS GitHub Actions CI green.
 
-## Phase 0 — Governance, Blueprint, Multi-Agent Rules & Cross-Platform CI *(Completed)*
+---
 
-* Finalized 10-pillar cross-platform `BLUEPRINT.md`, `ROADMAP.md`, and multi-agent `AGENTS.md`.
-* Published public repository `qira-dev/ShellMind-Cage` with MIT `LICENSE` and `.gitignore`.
-* Wired 3-OS GitHub Actions CI (`.github/workflows/ci.yml`) running on every push and PR.
+## Completed Milestones (`v1.0.0` & `v2.1.0`)
 
-## Phase 1 — Workspace Foundation, Policy Engine & `smc doctor`
+- [x] **Phase 0 (`41c9dfb`):** Governance, `BLUEPRINT.md`, `ROADMAP.md`, `AGENTS.md`, MIT `LICENSE`, 3-OS GitHub Actions CI.
+- [x] **Phase 1 (`fc8298f`):** Rust workspace, `smc-core`, `smc-policy` (`cage.toml` v1, 4 presets), `smc init`, `smc doctor`, `smc policy check`.
+- [x] **Phase 2 (`6237bad`):** `smc-sandbox` (Linux Landlock, macOS Seatbelt, Windows Job Objects) + `smc run`.
+- [x] **Phase 3 (`93ec83f`):** `smc-egress` (Argon2id + XChaCha20 vault, phantom registry, leak redactor, HTTP egress proxy) + `smc vault`.
+- [x] **Phase 4 (`3fc6e61`):** `smc-timetravel` (BLAKE3 snapshots, SQLite+WAL rewind, JSONL replay) + `smc snapshot|rewind|replay`.
+- [x] **Phase 5 (`30d2110`):** `smc-mcp-guard` (stdio MCP firewall, BLAKE3 schema pinning `-32010`, Unicode stego filter) + `smc mcp proxy`.
+- [x] **Phase 6 (`ca5a7d0`):** `smc-canary` (honeypot decoys, exit `11`) + `smc-governor` (USD/token/loop breaker, exit `12`).
+- [x] **Phase 7 (`d3683cb`):** `smc-freeze` (Linux/macOS `SIGSTOP`/`SIGCONT`, Windows `NtSuspendProcess`, TCP `WakeProxy`) + `smc service freeze|wake|status`.
+- [x] **Phase 8 (`6eebf21`):** `smc-audit` (Ed25519 + BLAKE3 Merkle chain, JSON/Markdown/SARIF 2.1.0) + `smc audit verify|export`.
+- [x] **Phase 9 (`e22d813`):** `smc-tui` (`ratatui` Sentinel dashboard, `SessionRegistry`, `KillSwitch`) + `smc sentinel`, `smc kill`, `smc wrap`.
+- [x] **Phase 10 (`15220ae` / `321c7f2`):** `v1.0.0` public 3-OS release + `SHA256SUMS.txt`.
+- [x] **v2.1.0 Integration & AI Ecosystem (`49e967a`, `618cc23`, `ea5d769`):** Live auto-wired `EgressProxy` + `LocalMitmCa` (`HTTPS CONNECT` MITM), `smc ca export`, `smc service proxy`, live `SessionRegistry` & canary `kill_tree()` tripwire, Read-Only MCP Server (`smc mcp serve`, 8 tools), pure-Rust lifecycle hooks (`smc hook pre-tool|session-start`), `.claude-plugin/` marketplace package, 2 subagents, 4 slash commands, 2 skills, dark/light SVG wordmarks, SHA256 `install.sh` / `install.ps1`, `SECURITY.md`, `CONTRIBUTING.md`.
 
-**Crates:** `smc-core`, `smc-policy`, `src/main.rs` (`smc`)  
-**Goal:** Establish the Rust workspace, cross-platform trait contracts, canonical `cage.toml` engine, and OS capability diagnostics.
+---
 
-* Initialize root `Cargo.toml` workspace with `overflow-checks = true`, `lto = true`, `strip = true`, and shared `[workspace.dependencies]`.
-* Implement `smc-core` shared types, exit codes (`0, 1, 2, 10–13`), OS storage paths (`directories`), and core traits (`SandboxBackend`, `SnapshotBackend`, `FreezeBackend`).
-* Implement `smc-policy` canonical `cage.toml` parser, schema validator, and 4 built-in presets (`dev`, `strict`, `ci`, `paranoid`).
-* Implement `smc init [--preset ...]` and `smc doctor` probing Linux (`Landlock` ABI, `seccomp`, userns, `cgroups v2`, `FICLONE`), macOS (`Seatbelt`, APFS `clonefile`), and Windows (`AppContainer`, `Job Objects`, DPAPI).
-* **CI & Acceptance Gate:** All 3 OS CI runners pass `fmt`, `clippy -D warnings`, policy unit tests, and live `smc doctor` + `smc init` smoke tests.
+## LOCKED Milestone 1 — `v2.2.0` ("Daily-Driver Hardening")
 
-## Phase 2 — Cross-Platform OS-Native Sandbox (`smc-sandbox`)
+*Goal: Close every daily-driver runtime bug surfaced by the 136-question `d1.3-ultra` audit so `smc wrap claude|codex|cursor|openclaw` runs rock-solid on Linux, macOS, and Windows (elevating grade from `1.35 Alpha` → `2.67 Production Solid`, ready for public HN/Reddit/Homebrew/crates.io launch).*
 
-**Crates:** `smc-sandbox` (`src/os/linux.rs`, `src/os/macos.rs`, `src/os/windows.rs`)  
-**Goal:** Enforce real OS-level filesystem, process, and resource isolation without root or Docker.
+- [ ] **Phase 11 — Streaming HTTPS MITM Proxy, Keep-Alive & Anti-SSRF Hardening (`smc-egress`)**
+  - Sliding-window streaming SSE / `Transfer-Encoding: chunked` forwarder & redactor (eliminates LLM streaming stalls & large-download OOM).
+  - HTTP/1.1 keep-alive multi-request loop inside `CONNECT` tunnels + strict `Host` == `CONNECT` authority validation.
+  - DNS-to-IP pinning (single resolve -> full IPv4 + IPv6 private/link-local/mapped CIDR check -> direct `SocketAddr` connect).
+  - Bounded worker pool (`256` max connections -> `503`), bounded `LocalMitmCa` leaf cache (`256` LRU), `Accept-Encoding: identity` on secret-bound routes, outbound `Content-Length` recalc, configurable `phantom_prefix` (`sk-ant-smc_ph_...`), atomic vault saves, `smc vault import .env`, `smc ca status|rotate`.
+- [ ] **Phase 12 — Child Env Scrubbing, `RLIMIT_AS` V8 Fix, Private `TMPDIR` & Field-Aware Hooks (`smc-sandbox`, `src/main.rs`, `src/hooks.rs`)**
+  - Strip `SMC_VAULT_PASSPHRASE` + host API secrets from child env by default (with `sandbox.pass_env` opt-in).
+  - Make `RLIMIT_AS` opt-in (`sandbox.enforce_rlimit_as = false` default) so Node.js/V8, Go, JVM, and Rust tools never crash on virtual address reservation; add `--allow-degraded` fail-closed guard on Linux `< 5.13`.
+  - Per-session private `TMPDIR` (`0700`) auto-cleaned on exit.
+  - Field-aware `smc hook pre-tool` (`file_path` for `Edit`/`Write`, `command` for `Bash`/`PowerShell`) + 5s auto-checkpoint debounce.
+- [ ] **Phase 13 — `.gitignore`-Aware Time-Travel, Blob GC, Pre-Rewind Backup & Canary/Unicode Fixes (`smc-timetravel`, `smc-canary`, `smc-mcp-guard`)**
+  - Respect `.gitignore` + skip `target/`, `node_modules/`, `.venv/`, `.git/`, `.smc/`, files `> 100 MB` in `TimeTravelStore`.
+  - Unreferenced BLAKE3 blob GC inside `prune()`, automatic `pre-rewind` safety snapshot before `rewind()`, preserve Unix `+x` bits, skip symlinks safely.
+  - Auto `.git/info/exclude` for planted canary decoys + Base64/URL-encoded canary exfiltration detection + optional decoy env var.
+  - Bengali/Indic/Emoji ZWJ/ZWNJ preservation in `smc-mcp-guard` Unicode stego filter (keeping Unicode Tags `U+E0000..U+E007F` & Bidi overrides strictly blocked).
+- [ ] **Phase 14 — Persistent Ed25519 Audit Keys, Live Egress Audit Events, Locked SessionRegistry & `v2.2.0` Release (`smc-audit`, `smc-tui`, Release)**
+  - Persistent `<config_dir>/audit.key` (`0600`), `smc audit pubkey`, and `smc audit verify <file> --pubkey <HEX>`.
+  - Record live `EgressProxy` allow/block/swap/redaction events in `MerkleAuditLog`.
+  - Advisory file lock + atomic temp-file rename for `SessionRegistry`, PID start-time verification in `KillSwitch`, and 1-key `y` kill confirmation in `smc sentinel`.
+  - Bump workspace + plugin + installers to `v2.2.0`, verify 3-OS CI + `smg scan`, publish `v2.2.0` GitHub Release, and prepare Homebrew tap + `crates.io` metadata.
 
-* **Linux:** Rootless `Landlock` filesystem allowlist/denylist + `seccomp-bpf` dangerous syscall filter + `PR_SET_NO_NEW_PRIVS` + `setpgid` process group isolation.
-* **macOS:** Dynamic SBPL profile generator + `Seatbelt` execution wrapper + `setpgid` isolation.
-* **Windows:** Win32 `Job Object` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, memory/CPU/process caps) + `AppContainer`/Restricted Token launch.
-* Wire `smc run [--policy cage.toml] -- <cmd...>`.
-* **CI & Acceptance Gate:** OS-specific integration tests on Linux, macOS, and Windows prove a caged child **cannot** read denied paths outside workspace and all grandchildren die cleanly on `kill_tree`.
+---
 
-## Phase 3 — Zero-Trust Credential Vault & Phantom-Token Proxy (`smc-egress`)
+## LOCKED Milestone 2 — `v3.0.0` ("Enterprise & Kernel Moat")
 
-**Crates:** `smc-egress`  
-**Goal:** Ensure no caged agent ever sees a plaintext secret.
+*Goal: Close OS kernel network-bypass & Windows FS parity gaps, wire live LLM cost/loop governing into `EgressProxy`, and upgrade MCP & Sentinel to enterprise mission-control grade (`2.78 / 3.00 Enterprise-Ready`).*
 
-* Implement `Argon2id` + `XChaCha20-Poly1305` local encrypted vault (`0700`/`0600` perms on Unix) + OS Keychain integration (`smc vault set|list|rm|bind`).
-* Implement phantom token generator (`smc_ph_*`) and env injector.
-* Build pure-Rust HTTP/HTTPS egress proxy enforcing `network.allow_hosts`, private-IP blocking, strict TLS validation, domain-bound `(host, path_prefix, method)` phantom→real secret swap, and bidirectional leak redaction (raw, base64, URL-encoded).
-* **CI & Acceptance Gate:** Loopback mock-server tests across all 3 OSes verify real secrets are injected ONLY to allowlisted targets, blocked on rogue hosts, and stripped if echoed back.
-
-## Phase 4 — Time-Travel CoW Snapshots, DB Checkpoints & Replay (`smc-timetravel`)
-
-**Crates:** `smc-timetravel`  
-**Goal:** Sub-second workspace/DB rollback and deterministic offline replay.
-
-* Build BLAKE3 content-addressed snapshot store with OS-native zero-copy (`FICLONE` on Linux, APFS `clonefile` on macOS, NTFS hardlinks on Windows) and portable fallback.
-* Add automatic pre-mutation workspace + WAL-safe SQLite checkpointing and `smc rewind [step_id] [--diff]`.
-* Add session recorder (stdin/stdout/HTTP/MCP frames) and offline `smc replay <session_id> --until <step>`.
-* **CI & Acceptance Gate:** Mutate/delete 100+ files + SQLite rows inside a caged run → `smc rewind` restores byte-for-byte identical state in `< 100 ms` on all 3 OSes.
-
-## Phase 5 — MCP Protocol Firewall & Rug-Pull Guard (`smc-mcp-guard`)
-
-**Crates:** `smc-mcp-guard`  
-**Goal:** Intercept, govern, and protect every MCP tool call across all AI IDEs and agents.
-
-* Implement transparent `stdio` and `Streamable HTTP/SSE` MCP proxy (`smc mcp proxy -- <server-cmd...>`).
-* Enforce per-server, per-tool, and argument-level `allow`/`deny`/`approve` policies from `cage.toml`.
-* Implement BLAKE3 tool-schema pinning (mid-session rug-pull detection) and Unicode Bidi/Tag stego + indirect prompt-injection filter on tool outputs.
-* **CI & Acceptance Gate:** Mock MCP server tests prove unauthorized tool calls are blocked, mid-session schema tampering triggers immediate halt, and hidden stego payloads are stripped/flagged.
-
-## Phase 6 — Canary-File Tripwires & Token/Cost Circuit Breaker (`smc-canary` + `smc-governor`)
-
-**Crates:** `smc-canary`, `smc-governor`  
-**Goal:** Active intrusion trapping and overnight API bill protection.
-
-* Implement virtual decoy canary files + unique tracked canary tokens monitored across filesystem access and egress proxy; automatic process-tree freeze + exit code `11` on trigger.
-* Implement provider-aware LLM token/USD accounting (Anthropic, OpenAI, Gemini, OpenRouter) with hard session caps (`max_session_usd`, `max_tokens_per_min`) and repetitive-loop circuit breaker (exit code `12`).
-* **CI & Acceptance Gate:** Reading/exfiltrating a canary freezes the child in `< 10 ms`; exceeding mock budget or repeating identical calls trips the breaker deterministically.
-
-## Phase 7 — Idle-First Freeze & Wake-on-Request Micro-Runtime (`smc-freeze`)
-
-**Crates:** `smc-freeze` (`src/os/linux.rs`, `src/os/macos.rs`, `src/os/windows.rs`)  
-**Goal:** Freeze idle dev services and paused agents to 0% CPU and wake them transparently on demand.
-
-* Implement OS-native freeze/thaw backends (Linux `cgroups v2`/SIGSTOP, macOS `SIGSTOP`/`SIGCONT`, Windows `NtSuspendProcess` + WorkingSet trim).
-* Build TCP/HTTP Wake-on-Request proxy with connection buffering, `< 50 ms` thaw, and auto-idle timers (`smc service add|freeze|wake|ls`).
-* **CI & Acceptance Gate:** Freeze a mock HTTP server → verify frozen state → send HTTP request to proxy port → server wakes and returns `HTTP 200` with zero dropped bytes across all 3 OSes.
-
-## Phase 8 — Cryptographic Merkle Audit Log & Compliance Receipts (`smc-audit`)
-
-**Crates:** `smc-audit`  
-**Goal:** Tamper-evident forensic proof of every caged session.
-
-* Implement append-only Ed25519-signed BLAKE3 Merkle chain recording commands, file hash deltas, MCP calls, egress hosts, canary events, and policy decisions.
-* Implement `smc audit verify <session>` and `JSON` / `Markdown` / `SARIF` exporters.
-* **CI & Acceptance Gate:** Flipping any single byte in a historical entry causes `smc audit verify` to fail deterministically with the exact corrupted sequence index.
-
-## Phase 9 — Live Sentinel TUI, Instant Kill-Switch & Agent Wrappers (`smc-tui` + `smc-cli`)
-
-**Crates:** `smc-tui`, `src/main.rs`  
-**Goal:** Frictionless daily developer UX and real-time control room.
-
-* Implement local daemon IPC (Unix Domain Socket `0600` on Linux/macOS, Named Pipe on Windows) streaming live events to `smc sentinel`.
-* Build `ratatui` live dashboard showing active caged agents, managed services, ports, file mutations, egress traffic, token spend, and interactive approval queue.
-* Wire sub-5ms `smc kill [--session ID | --all]` (`K` hotkey) revoking phantom tokens and terminating full process trees across all 3 OSes.
-* Ship zero-config wrappers: `smc wrap claude`, `smc wrap codex`, `smc wrap cursor`, `smc wrap openclaw`.
-* **CI & Acceptance Gate:** IPC + kill-switch integration tests verify `< 5 ms` multi-level tree termination and token revocation on all 3 OSes.
-
-## Phase 10 — Release Automation, Security Self-Audit & `v1.0.0`
-
-**Goal:** Production hardening and multi-OS public release.
-
-* Add GitHub Actions release workflow (`.github/workflows/release.yml`) building signed static binaries + SHA256SUMS for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64`.
-* Run `ShellMind Guard` (`smg scan . --deep-audit`) against the entire `ShellMind Cage` repository and verify `0` findings in `src/` and `crates/`.
-* Verify stripped binary size `< 20 MB`, complete full documentation audit, and tag `v1.0.0`.
+- [ ] **Phase 15 — Linux Landlock V4+ TCP Confinement & macOS Seatbelt Proxy-Only Hardening (`smc-sandbox`)**
+  - Enforce `LANDLOCK_ACCESS_NET_CONNECT_TCP` restricted strictly to `EgressProxy`'s loopback port on Linux 6.7+ kernels (preventing direct-socket proxy bypass); add explicit macOS Seatbelt `localhost:<proxy_port>`-only network rule + `~/Library/Keychains` deny.
+- [ ] **Phase 16 — Windows Native AppContainer Filesystem Confinement (`smc-sandbox/src/os/windows.rs`)**
+  - Launch Windows caged processes inside a Win32 `AppContainer` profile with explicit `GrantAccess` ACLs scoped to the workspace and private temp dir; update `smc doctor` Windows enforcement tier to `HARD_KERNEL` / `Tier 1`.
+- [ ] **Phase 17 — Live `SessionGovernor` Inside `EgressProxy` (`smc-governor` + `smc-egress`)**
+  - Parse live token usage from Anthropic (`message_start`/`message_delta`), OpenAI (`usage`), and Gemini (`usageMetadata`) streaming/JSON responses inside `EgressProxy`.
+  - Enforce `max_session_usd`, `max_tokens_per_min`, and identical-call loop breaker by returning **HTTP `429 Too Many Requests` (`SMC-GOVERNOR-BUDGET-EXCEEDED`)**; add `[governor.model_prices]` overrides in `cage.toml`.
+- [ ] **Phase 18 — Persistent `.smc-mcp.lock`, Response Injection Scanning & Streamable HTTP MCP Proxy (`smc-mcp-guard`)**
+  - Cross-session BLAKE3 schema lockfile (`.smc-mcp.lock`) + `smc mcp trust` + `smc mcp wrap-config`.
+  - Scan MCP tool **responses** for indirect prompt injection & canary tokens; add argument-level policy rules; route `approve` prompts via `/dev/tty` or Sentinel IPC; add Streamable HTTP/SSE MCP proxy mode.
+- [ ] **Phase 19 — Live Sentinel Event Stream, OS Keyring Vault Unlock & `v3.0.0` Release (`smc-tui`, `smc-egress`, Release)**
+  - Real-time local IPC event stream (Unix socket `0600` / Windows Named Pipe) feeding live egress hosts, blocked calls, phantom swaps, token spend (`$X.XX / $5.00`), and snapshots into `smc sentinel`.
+  - Opt-in OS Keyring integration (Linux Secret Service, macOS Keychain, Windows Credential Manager) + interactive TTY prompt for `smc vault`.
+  - Full 3-OS CI + `smg` security audit + `v3.0.0` GitHub Release.
