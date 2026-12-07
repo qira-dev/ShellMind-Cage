@@ -128,6 +128,7 @@ fn https_connect_mitm_swaps_phantom_and_redacts_echoed_secret() {
         extra_upstream_ca_pem: Some(up_cert_pem),
         canary_tokens: Vec::new(),
         on_tripwire: None,
+        on_event: None,
     };
     let mut proxy = EgressProxy::start(proxy_cfg, policy, registry).unwrap();
 
@@ -232,6 +233,7 @@ fn live_canary_exfiltration_tripwire_kills_running_process_tree() {
         extra_upstream_ca_pem: None,
         canary_tokens: vec![token.clone()],
         on_tripwire: Some(on_tripwire),
+        on_event: None,
     };
     let mut proxy = EgressProxy::start(proxy_cfg, policy, PhantomRegistry::new()).unwrap();
 
@@ -241,6 +243,7 @@ fn live_canary_exfiltration_tripwire_kills_running_process_tree() {
         args: vec!["30".into()],
         workspace: tmp.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: None,
         max_pids: None,
     };
@@ -251,6 +254,7 @@ fn live_canary_exfiltration_tripwire_kills_running_process_tree() {
         args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
         workspace: tmp.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: None,
         max_pids: None,
     };

@@ -28,6 +28,8 @@ pub struct SpawnSpec {
     pub args: Vec<String>,
     pub workspace: PathBuf,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove_env: Vec<String>,
     pub max_memory_mb: Option<u64>,
     pub max_pids: Option<u32>,
 }

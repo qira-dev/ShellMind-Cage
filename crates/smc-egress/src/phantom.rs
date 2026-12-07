@@ -73,7 +73,29 @@ impl PhantomRegistry {
         path_prefix: impl Into<String>,
         methods: Vec<String>,
     ) -> String {
-        let token = mint_phantom_token();
+        self.register_with_prefix(
+            env_var,
+            secret_name,
+            real_secret,
+            allow_host,
+            path_prefix,
+            methods,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_prefix(
+        &self,
+        env_var: impl Into<String>,
+        secret_name: impl Into<String>,
+        real_secret: impl Into<String>,
+        allow_host: impl Into<String>,
+        path_prefix: impl Into<String>,
+        methods: Vec<String>,
+        phantom_prefix: Option<&str>,
+    ) -> String {
+        let token = mint_phantom_token(phantom_prefix);
         let binding = PhantomBinding {
             env_var: env_var.into(),
             secret_name: secret_name.into(),
@@ -87,6 +109,22 @@ impl PhantomRegistry {
             guard.push(binding);
         }
         token
+    }
+
+    #[must_use]
+    pub fn has_binding_for_target(&self, host: &str, path: &str, method: &str) -> bool {
+        let Ok(guard) = self.bindings.read() else {
+            return false;
+        };
+        guard.iter().any(|b| b.matches_target(host, path, method))
+    }
+
+    #[must_use]
+    pub fn max_secret_len(&self) -> usize {
+        let Ok(guard) = self.bindings.read() else {
+            return 0;
+        };
+        guard.iter().map(|b| b.real_secret.len()).max().unwrap_or(0)
     }
 
     #[must_use]
@@ -156,7 +194,7 @@ impl PhantomRegistry {
     }
 }
 
-fn mint_phantom_token() -> String {
+fn mint_phantom_token(prefix: Option<&str>) -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     let mut hex = String::with_capacity(32);
@@ -164,7 +202,10 @@ fn mint_phantom_token() -> String {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("smc_ph_{hex}")
+    match prefix {
+        Some(p) if !p.trim().is_empty() => format!("{}smc_ph_{hex}", p.trim()),
+        _ => format!("smc_ph_{hex}"),
+    }
 }
 
 #[cfg(test)]

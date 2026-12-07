@@ -28,11 +28,11 @@ pub(crate) fn probe_capabilities() -> SandboxCapabilities {
         os: doc.os,
         arch: doc.arch,
         tier: EnforcementTier::OsProfile,
-        filesystem_isolation: true,
+        filesystem_isolation: false,
         syscall_filtering: false,
         process_group_kill: true,
         notes: vec![
-            "Windows Job Object (KILL_ON_JOB_CLOSE + memory/PID caps + tree termination)".into(),
+            "Windows Job Object (Tier 2: KILL_ON_JOB_CLOSE + memory/PID caps + tree termination; AppContainer FS isolation planned for v3.0.0)".into(),
         ],
     }
 }
@@ -84,6 +84,9 @@ fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     cmd.current_dir(&spec.workspace);
+    for k in &spec.remove_env {
+        cmd.env_remove(k);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }

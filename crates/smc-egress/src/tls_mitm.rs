@@ -13,6 +13,16 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+const MAX_LEAF_CACHE: usize = 256;
+
+#[derive(Debug, Clone)]
+pub struct CaInfo {
+    pub cert_path: Option<PathBuf>,
+    pub exists: bool,
+    pub cached_leaves: usize,
+    pub pem_len: usize,
+}
+
 /// Local opt-in ECDSA P-256 Root CA for HTTPS CONNECT phantom-token swapping
 /// and bidirectional secret leak redaction.
 pub struct LocalMitmCa {
@@ -90,6 +100,29 @@ impl LocalMitmCa {
         self.ca_cert_path.as_deref()
     }
 
+    #[must_use]
+    pub fn cert_info(&self) -> CaInfo {
+        let cached_leaves = self.leaf_cache.lock().map(|c| c.len()).unwrap_or(0);
+        let exists = self
+            .ca_cert_path
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        CaInfo {
+            cert_path: self.ca_cert_path.clone(),
+            exists,
+            cached_leaves,
+            pem_len: self.ca_cert_pem.len(),
+        }
+    }
+
+    /// Force-rotate the local ECDSA P-256 Root CA in `dir`, replacing `ca-cert.pem` and `ca-key.pem`.
+    pub fn rotate_in_dir(dir: &Path) -> Result<Self> {
+        let _ = fs::remove_file(dir.join("ca-cert.pem"));
+        let _ = fs::remove_file(dir.join("ca-key.pem"));
+        Self::load_or_create(dir)
+    }
+
     /// Build or fetch a cached `rustls::ServerConfig` for `host` with ALPN pinned to `http/1.1`
     /// and proper IP-vs-DNS SAN selection.
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>> {
@@ -147,6 +180,9 @@ impl LocalMitmCa {
         let arc_cfg = Arc::new(server_cfg);
 
         if let Ok(mut cache) = self.leaf_cache.lock() {
+            if cache.len() >= MAX_LEAF_CACHE {
+                cache.clear();
+            }
             cache.insert(key_name, Arc::clone(&arc_cfg));
         }
         Ok(arc_cfg)

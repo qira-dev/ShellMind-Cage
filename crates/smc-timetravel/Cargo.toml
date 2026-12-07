@@ -9,6 +9,7 @@ description = "BLAKE3 content-addressed CoW snapshot store, SQLite checkpointing
 
 [dependencies]
 blake3.workspace = true
+globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smc-core = { path = "../smc-core" }

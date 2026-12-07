@@ -1421,6 +1421,7 @@ dependencies = [
 name = "shellmind-cage"
 version = "2.1.0"
 dependencies = [
+ "base64",
  "clap",
  "rcgen",
  "rustls",
@@ -1599,6 +1600,7 @@ name = "smc-timetravel"
 version = "2.1.0"
 dependencies = [
  "blake3",
+ "globset",
  "serde",
  "serde_json",
  "smc-core",

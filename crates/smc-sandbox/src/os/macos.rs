@@ -78,6 +78,9 @@ fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<Child> {
     };
 
     cmd.current_dir(&spec.workspace);
+    for k in &spec.remove_env {
+        cmd.env_remove(k);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }

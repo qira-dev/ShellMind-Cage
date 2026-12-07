@@ -46,6 +46,10 @@ pub struct MetaConfig {
     pub preset: PolicyPreset,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     pub workspace: String,
@@ -54,6 +58,15 @@ pub struct SandboxConfig {
     pub deny_paths: Vec<String>,
     pub max_memory_mb: u64,
     pub max_pids: u32,
+    /// Opt-in RLIMIT_AS enforcement on Linux (disabled by default to avoid breaking V8/Node/Go/JVM virtual memory reservations).
+    #[serde(default)]
+    pub enforce_rlimit_as: bool,
+    /// Scrub common host API keys & master vault passphrase from caged child environments by default.
+    #[serde(default = "default_true")]
+    pub scrub_host_secrets: bool,
+    /// Explicit host environment variable names allowed to pass through into the caged child.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +85,9 @@ pub struct VaultBinding {
     pub path_prefix: String,
     #[serde(default)]
     pub methods: Vec<String>,
+    /// Optional prefix-preserving phantom prefix (e.g. "sk-ant-" -> "sk-ant-smc_ph_...") for SDKs with client-side prefix validation.
+    #[serde(default)]
+    pub phantom_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +181,9 @@ impl CagePolicy {
                     deny_paths: base_deny,
                     max_memory_mb: 4096,
                     max_pids: 128,
+                    enforce_rlimit_as: false,
+                    scrub_host_secrets: true,
+                    pass_env: Vec::new(),
                 },
                 network: NetworkConfig {
                     default: NetworkDefault::Deny,
@@ -229,6 +248,9 @@ impl CagePolicy {
                     deny_paths: base_deny,
                     max_memory_mb: 2048,
                     max_pids: 64,
+                    enforce_rlimit_as: false,
+                    scrub_host_secrets: true,
+                    pass_env: Vec::new(),
                 },
                 network: NetworkConfig {
                     default: NetworkDefault::Deny,
@@ -292,6 +314,9 @@ impl CagePolicy {
                     deny_paths: base_deny,
                     max_memory_mb: 4096,
                     max_pids: 128,
+                    enforce_rlimit_as: false,
+                    scrub_host_secrets: true,
+                    pass_env: Vec::new(),
                 },
                 network: NetworkConfig {
                     default: NetworkDefault::Deny,
@@ -351,6 +376,9 @@ impl CagePolicy {
                     deny_paths: base_deny,
                     max_memory_mb: 1024,
                     max_pids: 32,
+                    enforce_rlimit_as: false,
+                    scrub_host_secrets: true,
+                    pass_env: Vec::new(),
                 },
                 network: NetworkConfig {
                     default: NetworkDefault::Deny,

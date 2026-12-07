@@ -57,6 +57,7 @@ fn kill_switch_terminates_registered_caged_session_and_clears_ledger() {
         ],
         workspace: tmp.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: Some(512),
         max_pids: Some(16),
     };
@@ -67,6 +68,7 @@ fn kill_switch_terminates_registered_caged_session_and_clears_ledger() {
         args: vec!["30".into()],
         workspace: tmp.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: Some(512),
         max_pids: Some(16),
     };

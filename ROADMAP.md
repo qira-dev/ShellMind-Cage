@@ -27,17 +27,17 @@
 
 *Goal: Close every daily-driver runtime bug surfaced by the 136-question `d1.3-ultra` audit so `smc wrap claude|codex|cursor|openclaw` runs rock-solid on Linux, macOS, and Windows (elevating grade from `1.35 Alpha` → `2.67 Production Solid`, ready for public HN/Reddit/Homebrew/crates.io launch).*
 
-- [ ] **Phase 11 — Streaming HTTPS MITM Proxy, Keep-Alive & Anti-SSRF Hardening (`smc-egress`)**
+- [x] **Phase 11 — Streaming HTTPS MITM Proxy, Keep-Alive & Anti-SSRF Hardening (`smc-egress`)**
   - Sliding-window streaming SSE / `Transfer-Encoding: chunked` forwarder & redactor (eliminates LLM streaming stalls & large-download OOM).
   - HTTP/1.1 keep-alive multi-request loop inside `CONNECT` tunnels + strict `Host` == `CONNECT` authority validation.
   - DNS-to-IP pinning (single resolve -> full IPv4 + IPv6 private/link-local/mapped CIDR check -> direct `SocketAddr` connect).
   - Bounded worker pool (`256` max connections -> `503`), bounded `LocalMitmCa` leaf cache (`256` LRU), `Accept-Encoding: identity` on secret-bound routes, outbound `Content-Length` recalc, configurable `phantom_prefix` (`sk-ant-smc_ph_...`), atomic vault saves, `smc vault import .env`, `smc ca status|rotate`.
-- [ ] **Phase 12 — Child Env Scrubbing, `RLIMIT_AS` V8 Fix, Private `TMPDIR` & Field-Aware Hooks (`smc-sandbox`, `src/main.rs`, `src/hooks.rs`)**
+- [x] **Phase 12 — Child Env Scrubbing, `RLIMIT_AS` V8 Fix, Private `TMPDIR` & Field-Aware Hooks (`smc-sandbox`, `src/main.rs`, `src/hooks.rs`)**
   - Strip `SMC_VAULT_PASSPHRASE` + host API secrets from child env by default (with `sandbox.pass_env` opt-in).
   - Make `RLIMIT_AS` opt-in (`sandbox.enforce_rlimit_as = false` default) so Node.js/V8, Go, JVM, and Rust tools never crash on virtual address reservation; add `--allow-degraded` fail-closed guard on Linux `< 5.13`.
   - Per-session private `TMPDIR` (`0700`) auto-cleaned on exit.
   - Field-aware `smc hook pre-tool` (`file_path` for `Edit`/`Write`, `command` for `Bash`/`PowerShell`) + 5s auto-checkpoint debounce.
-- [ ] **Phase 13 — `.gitignore`-Aware Time-Travel, Blob GC, Pre-Rewind Backup & Canary/Unicode Fixes (`smc-timetravel`, `smc-canary`, `smc-mcp-guard`)**
+- [x] **Phase 13 — `.gitignore`-Aware Time-Travel, Blob GC, Pre-Rewind Backup & Canary/Unicode Fixes (`smc-timetravel`, `smc-canary`, `smc-mcp-guard`)**
   - Respect `.gitignore` + skip `target/`, `node_modules/`, `.venv/`, `.git/`, `.smc/`, files `> 100 MB` in `TimeTravelStore`.
   - Unreferenced BLAKE3 blob GC inside `prune()`, automatic `pre-rewind` safety snapshot before `rewind()`, preserve Unix `+x` bits, skip symlinks safely.
   - Auto `.git/info/exclude` for planted canary decoys + Base64/URL-encoded canary exfiltration detection + optional decoy env var.

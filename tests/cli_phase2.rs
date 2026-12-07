@@ -125,6 +125,7 @@ fn sandbox_kill_tree_terminates_spawned_child_cleanly() {
         ],
         workspace: ws.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: Some(512),
         max_pids: Some(16),
     };
@@ -135,6 +136,7 @@ fn sandbox_kill_tree_terminates_spawned_child_cleanly() {
         args: vec!["30".into()],
         workspace: ws.clone(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
         max_memory_mb: Some(512),
         max_pids: Some(16),
     };

@@ -149,6 +149,9 @@ enum Commands {
         /// Permit the local EgressProxy to forward to loopback (127.0.0.1 / ::1) upstreams
         #[arg(long)]
         allow_loopback_proxy: bool,
+        /// Permit running in degraded mode on Linux kernels lacking Landlock LSM
+        #[arg(long)]
+        allow_degraded: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -173,6 +176,9 @@ enum Commands {
         no_proxy: bool,
         #[arg(long)]
         allow_loopback_proxy: bool,
+        /// Permit running in degraded mode on Linux kernels lacking Landlock LSM
+        #[arg(long)]
+        allow_degraded: bool,
         /// Print resolved wrapper plan without executing the agent binary
         #[arg(long)]
         dry_run: bool,
@@ -283,6 +289,10 @@ enum CaAction {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Show status and path of the local ECDSA P-256 Root CA
+    Status,
+    /// Rotate (regenerate) the local ECDSA P-256 Root CA certificate and private key
+    Rotate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -300,6 +310,12 @@ enum VaultAction {
     },
     Rm {
         name: String,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Import KEY=VALUE secrets from a local .env file into the encrypted vault
+    Import {
+        file: PathBuf,
         #[arg(long)]
         vault: Option<PathBuf>,
     },
@@ -401,7 +417,23 @@ struct CagedRunOpts {
     vault_path: Option<PathBuf>,
     no_proxy: bool,
     allow_loopback_proxy: bool,
+    allow_degraded: bool,
 }
+
+const ALWAYS_SCRUB_ENV_KEYS: &[&str] = &["SMC_VAULT_PASSPHRASE", "SMC_SECRET_VALUE"];
+
+const DEFAULT_HOST_SECRET_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "STRIPE_SECRET_KEY",
+    "SLACK_BOT_TOKEN",
+];
 
 fn load_effective_policy(policy_path: Option<&PathBuf>, preset: PresetArg) -> Result<CagePolicy> {
     if let Some(p) = policy_path {
@@ -488,13 +520,14 @@ fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
                 let vault = EncryptedVault::load(&vpath, &pass)?;
                 for b in &opts.policy.vault.bindings {
                     if let Some(real) = vault.get(&b.secret) {
-                        phantom_registry.register(
+                        phantom_registry.register_with_prefix(
                             &b.env,
                             &b.secret,
                             real,
                             &b.allow_host,
                             &b.path_prefix,
                             b.methods.clone(),
+                            b.phantom_prefix.as_deref(),
                         );
                     }
                 }
@@ -502,14 +535,52 @@ fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
         }
     }
 
-    let sandbox = Arc::new(NativeSandbox::from_policy(
-        &opts.policy,
-        Some(&opts.workspace),
-    ));
+    // Create private per-session TMPDIR (mode 0700 on Unix) so child never shares host /tmp
+    let session_tmp =
+        paths
+            .data_dir
+            .join("tmp")
+            .join(format!("tmp-{}-{}", std::process::id(), unix_ms_now()));
+    fs::create_dir_all(&session_tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&session_tmp, fs::Permissions::from_mode(0o700));
+    }
+
+    let sandbox = Arc::new(
+        NativeSandbox::from_policy(&opts.policy, Some(&opts.workspace))
+            .with_allow_degraded(opts.allow_degraded)
+            .with_extra_write(session_tmp.clone()),
+    );
     let live_child: Arc<Mutex<Option<CagedChild>>> = Arc::new(Mutex::new(None));
     let tripwire_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut child_env: BTreeMap<String, String> = phantom_registry.child_env_map();
+    let tmp_str = session_tmp.to_string_lossy().into_owned();
+    child_env.insert("TMPDIR".into(), tmp_str.clone());
+    child_env.insert("TEMP".into(), tmp_str.clone());
+    child_env.insert("TMP".into(), tmp_str);
+
+    // Build child env scrub list (ALWAYS remove master vault passphrase + secret value)
+    let mut remove_env: Vec<String> = ALWAYS_SCRUB_ENV_KEYS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if opts.policy.sandbox.scrub_host_secrets {
+        for key in DEFAULT_HOST_SECRET_ENV_KEYS {
+            if !opts
+                .policy
+                .sandbox
+                .pass_env
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(key))
+            {
+                remove_env.push((*key).to_string());
+            }
+        }
+    }
+
     let mut proxy_handle = None;
 
     if !opts.no_proxy {
@@ -541,6 +612,7 @@ fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
             extra_upstream_ca_pem: None,
             canary_tokens,
             on_tripwire: Some(on_tripwire),
+            on_event: None,
         };
         let handle = EgressProxy::start(proxy_cfg, opts.policy.clone(), phantom_registry.clone())?;
         let proxy_url = format!("http://{}", handle.local_addr());
@@ -565,6 +637,7 @@ fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
         args: opts.args.clone(),
         workspace: opts.workspace.clone(),
         env: child_env,
+        remove_env,
         max_memory_mb: Some(opts.policy.sandbox.max_memory_mb),
         max_pids: Some(opts.policy.sandbox.max_pids),
     };
@@ -611,6 +684,7 @@ fn execute_caged_session(opts: CagedRunOpts) -> Result<i32> {
         handle.stop();
     }
     phantom_registry.revoke_all();
+    let _ = fs::remove_dir_all(&session_tmp);
 
     let status = status_res?;
     let exit_code = status.code().unwrap_or(1);
@@ -746,6 +820,7 @@ fn run(cli: Cli) -> Result<i32> {
             vault,
             no_proxy,
             allow_loopback_proxy,
+            allow_degraded,
             cmd,
         } => {
             let effective = load_effective_policy(policy.as_ref(), preset)?;
@@ -762,6 +837,7 @@ fn run(cli: Cli) -> Result<i32> {
                 vault_path: vault,
                 no_proxy,
                 allow_loopback_proxy,
+                allow_degraded,
             })
         }
         Commands::Wrap {
@@ -774,6 +850,7 @@ fn run(cli: Cli) -> Result<i32> {
             vault,
             no_proxy,
             allow_loopback_proxy,
+            allow_degraded,
             dry_run,
             args,
         } => {
@@ -809,6 +886,7 @@ fn run(cli: Cli) -> Result<i32> {
                 vault_path: vault,
                 no_proxy,
                 allow_loopback_proxy,
+                allow_degraded,
             })
         }
         Commands::Sentinel { once } => {
@@ -853,6 +931,34 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 Ok(EXIT_OK)
             }
+            CaAction::Status => {
+                let paths = SmcPaths::discover()?;
+                let ca = LocalMitmCa::load_or_create(&paths.config_dir.join("ca"))?;
+                let info = ca.cert_info();
+                println!(
+                    "CA status: exists={} path={} pem_bytes={}",
+                    info.exists,
+                    info.cert_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<in-memory>".into()),
+                    info.pem_len
+                );
+                Ok(EXIT_OK)
+            }
+            CaAction::Rotate => {
+                let paths = SmcPaths::discover()?;
+                let ca = LocalMitmCa::rotate_in_dir(&paths.config_dir.join("ca"))?;
+                let info = ca.cert_info();
+                println!(
+                    "Rotated ShellMind Cage Root CA at {}",
+                    info.cert_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<in-memory>".into())
+                );
+                Ok(EXIT_OK)
+            }
         },
         Commands::Vault { action } => {
             let pass = vault_passphrase()?;
@@ -887,6 +993,34 @@ fn run(cli: Cli) -> Result<i32> {
                     } else {
                         println!("Secret '{name}' not found");
                     }
+                    Ok(EXIT_OK)
+                }
+                VaultAction::Import { file, vault } => {
+                    let path = resolve_vault_path(vault)?;
+                    let raw = fs::read_to_string(&file)?;
+                    let mut v = EncryptedVault::load(&path, &pass)?;
+                    let mut imported = 0usize;
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('#') {
+                            continue;
+                        }
+                        let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+                        if let Some((k, val)) = stripped.split_once('=') {
+                            let key = k.trim();
+                            let val = val.trim().trim_matches(['"', '\'']);
+                            if !key.is_empty() {
+                                v.set(key, val);
+                                imported += 1;
+                            }
+                        }
+                    }
+                    v.save(&path, &pass)?;
+                    println!(
+                        "Imported {imported} secret(s) from '{}' into {}",
+                        file.display(),
+                        path.display()
+                    );
                     Ok(EXIT_OK)
                 }
             }

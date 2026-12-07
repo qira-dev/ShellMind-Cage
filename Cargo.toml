@@ -83,6 +83,7 @@ smc-timetravel = { path = "crates/smc-timetravel" }
 smc-tui = { path = "crates/smc-tui" }
 
 [dev-dependencies]
+base64.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true

@@ -107,8 +107,13 @@ impl EncryptedVault {
         let encoded = serde_json::to_string_pretty(&env)
             .map_err(|e| SmcError::Runtime(format!("vault envelope encode failed: {e}")))?;
 
-        let tmp = path.with_extension("smc-vault.tmp");
-        fs::write(&tmp, encoded)?;
+        let tmp = path.with_extension(format!("smc-vault.tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+        }
         set_file_permissions_0600(&tmp)?;
         fs::rename(&tmp, path)?;
         set_file_permissions_0600(path)?;

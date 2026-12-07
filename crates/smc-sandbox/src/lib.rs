@@ -50,6 +50,8 @@ pub struct SandboxRuntimeConfig {
     pub deny_network_outbound: bool,
     pub max_memory_mb: Option<u64>,
     pub max_pids: Option<u32>,
+    pub enforce_rlimit_as: bool,
+    pub allow_degraded: bool,
 }
 
 impl SandboxRuntimeConfig {
@@ -90,6 +92,8 @@ impl SandboxRuntimeConfig {
             deny_network_outbound,
             max_memory_mb: Some(policy.sandbox.max_memory_mb),
             max_pids: Some(policy.sandbox.max_pids),
+            enforce_rlimit_as: policy.sandbox.enforce_rlimit_as,
+            allow_degraded: false,
         }
     }
 }
@@ -110,6 +114,24 @@ impl NativeSandbox {
             policy,
             workspace_override,
         ))
+    }
+
+    #[must_use]
+    pub fn with_allow_degraded(mut self, allow: bool) -> Self {
+        self.config.allow_degraded = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra_write(mut self, path: PathBuf) -> Self {
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        if !self.config.allow_write.contains(&canon) {
+            self.config.allow_write.push(canon.clone());
+        }
+        if !self.config.allow_read.contains(&canon) {
+            self.config.allow_read.push(canon);
+        }
+        self
     }
 
     /// Spawn a live caged child handle without blocking on exit.

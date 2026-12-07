@@ -86,14 +86,21 @@ fn is_denied(candidate: &Path, deny_paths: &[PathBuf]) -> bool {
 fn build_caged_command(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Command {
     let read_paths = collect_read_paths(cfg);
     let write_paths = collect_write_paths(cfg);
-    let max_mem_bytes = spec
-        .max_memory_mb
-        .or(cfg.max_memory_mb)
-        .map(|mb| mb.saturating_mul(1024 * 1024));
+    // Apply RLIMIT_AS only when explicitly opted in (prevents crashing V8/Node/Go/JVM virtual memory reservations)
+    let max_mem_bytes = if cfg.enforce_rlimit_as {
+        spec.max_memory_mb
+            .or(cfg.max_memory_mb)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+    } else {
+        None
+    };
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     cmd.current_dir(&spec.workspace);
+    for k in &spec.remove_env {
+        cmd.env_remove(k);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -154,11 +161,17 @@ fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<Child> {
 }
 
 pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedProcess> {
+    let caps = probe_capabilities();
+    if !caps.filesystem_isolation && !cfg.allow_degraded {
+        return Err(SmcError::SandboxViolation(
+            "Linux Landlock LSM is unavailable on this kernel; pass --allow-degraded to run without filesystem isolation".into(),
+        ));
+    }
     let child = spawn_child(cfg, spec)?;
     let info = CagedChild {
         pid: child.id(),
         session_id: new_session_id(),
-        tier: if probe_capabilities().filesystem_isolation {
+        tier: if caps.filesystem_isolation {
             EnforcementTier::HardKernel
         } else {
             EnforcementTier::ProxyGuarded

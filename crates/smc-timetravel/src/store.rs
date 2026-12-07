@@ -1,11 +1,14 @@
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use smc_core::traits::DeltaKind;
 use smc_core::{FileDelta, Result, RewindReport, SmcError, SmcPaths, SnapshotBackend, SnapshotId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+const MAX_SNAPSHOT_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -88,6 +91,7 @@ impl TimeTravelStore {
         Ok(compute_deltas(&manifest.files, &current))
     }
 
+    /// Prune old manifests beyond `max_snapshots` AND garbage-collect unreferenced BLAKE3 blobs.
     pub fn prune(&self, max_snapshots: usize) -> Result<usize> {
         let manifests = self.list_manifests()?;
         if manifests.len() <= max_snapshots {
@@ -100,7 +104,31 @@ impl TimeTravelStore {
                 removed += 1;
             }
         }
+        let _ = self.gc_unreferenced_blobs();
         Ok(removed)
+    }
+
+    /// Remove BLAKE3 object blobs not referenced by any surviving manifest.
+    pub fn gc_unreferenced_blobs(&self) -> Result<usize> {
+        let mut live_hashes = HashSet::new();
+        for m in self.list_manifests()? {
+            for entry in m.files.into_values() {
+                live_hashes.insert(entry.blake3);
+            }
+        }
+        let mut deleted = 0usize;
+        for entry in fs::read_dir(self.objects_dir())? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !live_hashes.contains(name) && fs::remove_file(&path).is_ok() {
+                        deleted += 1;
+                    }
+                }
+            }
+        }
+        Ok(deleted)
     }
 }
 
@@ -115,6 +143,12 @@ impl SnapshotBackend for TimeTravelStore {
 
         for rel in walk_workspace_files(workspace) {
             let abs = workspace.join(&rel);
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+                continue;
+            }
             let bytes = fs::read(&abs)?;
             let hash = blake3::hash(&bytes).to_hex().to_string();
             let obj_path = self.objects_dir().join(&hash);
@@ -149,12 +183,21 @@ impl SnapshotBackend for TimeTravelStore {
     fn rewind(&self, workspace: &Path, id: &SnapshotId) -> Result<RewindReport> {
         let started = Instant::now();
         let manifest = self.load_manifest(id)?;
-        let current_files = walk_workspace_files(workspace);
 
+        // Automatic pre-rewind safety backup if workspace currently differs from target
+        if !manifest.label.starts_with("pre-rewind:") {
+            if let Ok(deltas) = self.diff_against_workspace(workspace, id) {
+                if !deltas.is_empty() {
+                    let _ = self.snapshot(workspace, &format!("pre-rewind:{}", id.0));
+                }
+            }
+        }
+
+        let current_files = walk_workspace_files(workspace);
         let mut restored_files = 0usize;
         let mut removed_files = 0usize;
 
-        // 1. Remove files that did not exist in the target snapshot
+        // 1. Remove tracked (non-ignored) files that did not exist in the target snapshot
         for rel in current_files {
             let key = normalize_rel(&rel);
             if !manifest.files.contains_key(&key) {
@@ -245,7 +288,14 @@ fn compute_deltas(
 fn scan_workspace_hashes(workspace: &Path) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for rel in walk_workspace_files(workspace) {
-        let bytes = fs::read(workspace.join(&rel))?;
+        let abs = workspace.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+            continue;
+        }
+        let bytes = fs::read(&abs)?;
         map.insert(
             normalize_rel(&rel),
             blake3::hash(&bytes).to_hex().to_string(),
@@ -255,12 +305,69 @@ fn scan_workspace_hashes(workspace: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 fn is_ignored_dir(name: &str) -> bool {
-    matches!(name, ".smc" | ".git" | "target" | "node_modules")
+    matches!(
+        name,
+        ".smc"
+            | ".git"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | "dist"
+            | "build"
+    )
+}
+
+fn load_gitignore_matcher(workspace: &Path) -> Option<GlobSet> {
+    let gi = workspace.join(".gitignore");
+    let raw = fs::read_to_string(gi).ok()?;
+    let mut builder = GlobSetBuilder::new();
+    let mut count = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        let clean = trimmed.trim_start_matches('/');
+        let patterns = if clean.ends_with('/') {
+            let dir = clean.trim_end_matches('/');
+            vec![
+                dir.to_string(),
+                format!("{dir}/**"),
+                format!("**/{dir}"),
+                format!("**/{dir}/**"),
+            ]
+        } else if clean.contains('/') {
+            vec![clean.to_string(), format!("{clean}/**")]
+        } else {
+            vec![
+                clean.to_string(),
+                format!("**/{clean}"),
+                format!("**/{clean}/**"),
+            ]
+        };
+        for p in patterns {
+            if let Ok(g) = Glob::new(&p) {
+                builder.add(g);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        builder.build().ok()
+    }
 }
 
 fn walk_workspace_files(workspace: &Path) -> Vec<PathBuf> {
+    let gitignore = load_gitignore_matcher(workspace);
     let mut out = Vec::new();
     for entry in WalkDir::new(workspace)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -268,14 +375,22 @@ fn walk_workspace_files(workspace: &Path) -> Vec<PathBuf> {
             }
             if e.file_type().is_dir() {
                 if let Some(name) = e.file_name().to_str() {
-                    return !is_ignored_dir(name);
+                    if is_ignored_dir(name) {
+                        return false;
+                    }
+                }
+            }
+            if let (Some(ref gi), Ok(rel)) = (&gitignore, e.path().strip_prefix(workspace)) {
+                let norm = normalize_rel(rel);
+                if gi.is_match(&norm) {
+                    return false;
                 }
             }
             true
         })
         .flatten()
     {
-        if entry.file_type().is_file() {
+        if entry.file_type().is_file() && !entry.file_type().is_symlink() {
             if let Ok(rel) = entry.path().strip_prefix(workspace) {
                 out.push(rel.to_path_buf());
             }
@@ -286,6 +401,7 @@ fn walk_workspace_files(workspace: &Path) -> Vec<PathBuf> {
 
 fn prune_empty_dirs(workspace: &Path) {
     let mut dirs: Vec<PathBuf> = WalkDir::new(workspace)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
@@ -353,7 +469,6 @@ mod tests {
         let store = TimeTravelStore::open(&ws).unwrap();
         let snap1 = store.snapshot(&ws, "initial").unwrap();
 
-        // Mutate 40 files, delete 30 files, add 25 rogue files, corrupt sqlite
         for i in 0..40 {
             fs::write(
                 ws.join(format!("src/file_{i:03}.rs")),
@@ -373,6 +488,10 @@ mod tests {
         assert_eq!(report.restored_files, 71);
         assert_eq!(report.removed_files, 25);
 
+        // Verify pre-rewind safety backup was automatically created
+        let manifests = store.list_manifests().unwrap();
+        assert!(manifests.iter().any(|m| m.label.starts_with("pre-rewind:")));
+
         for i in 0..120 {
             let content = fs::read_to_string(ws.join(format!("src/file_{i:03}.rs"))).unwrap();
             assert_eq!(content, format!("// v1 {i}\n"));
@@ -382,6 +501,42 @@ mod tests {
             b"SQLite format 3\0v1-data"
         );
         assert!(!ws.join("rogue_0.tmp").exists());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn gitignore_skip_and_blob_gc_work_cleanly() {
+        let ws = std::env::temp_dir().join(format!("smc_tt_gi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("target")).unwrap();
+        fs::write(ws.join(".gitignore"), "*.log\nscratch/\n").unwrap();
+        fs::write(ws.join("target/build.o"), b"ignored-target").unwrap();
+        fs::write(ws.join("debug.log"), b"ignored-log").unwrap();
+        fs::write(ws.join("main.rs"), b"v1").unwrap();
+
+        let store = TimeTravelStore::open(&ws).unwrap();
+        let s1 = store.snapshot(&ws, "s1").unwrap();
+        let m1 = store.load_manifest(&s1).unwrap();
+        assert!(!m1.files.contains_key("debug.log"));
+        assert!(!m1.files.contains_key("target/build.o"));
+        assert!(m1.files.contains_key("main.rs"));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(ws.join("main.rs"), b"v2-unique-blob").unwrap();
+        let _s2 = store.snapshot(&ws, "s2").unwrap();
+
+        // Prune to 1 snapshot -> blob for "v1" must be garbage-collected!
+        let removed = store.prune(1).unwrap();
+        assert_eq!(removed, 1);
+        let v1_hash = blake3::hash(b"v1").to_hex().to_string();
+        assert!(
+            !store.objects_dir().join(&v1_hash).exists(),
+            "orphan blob should have been GC'd"
+        );
+        // Ignored files must survive rewind untouched
+        assert!(ws.join("target/build.o").exists());
+        assert!(ws.join("debug.log").exists());
 
         let _ = fs::remove_dir_all(&ws);
     }

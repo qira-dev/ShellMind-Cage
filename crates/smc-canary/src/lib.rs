@@ -8,6 +8,9 @@ use smc_policy::{CanaryAction, CanaryConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const GIT_EXCLUDE_START: &str = "# smc-canary-start";
+const GIT_EXCLUDE_END: &str = "# smc-canary-end";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanaryTriggerKind {
@@ -26,6 +29,7 @@ pub struct CanaryAlert {
 
 #[derive(Debug, Clone)]
 struct PlantedCanary {
+    rel: String,
     path: PathBuf,
     token: String,
     blake3: String,
@@ -33,6 +37,7 @@ struct PlantedCanary {
 
 #[derive(Debug)]
 pub struct CanaryTrap {
+    workspace: PathBuf,
     action: CanaryAction,
     planted: Vec<PlantedCanary>,
     auto_cleanup: bool,
@@ -40,7 +45,7 @@ pub struct CanaryTrap {
 
 impl CanaryTrap {
     /// Plant configured decoy canary files inside `workspace` without overwriting
-    /// any pre-existing user files.
+    /// any pre-existing user files, and register them in `.git/info/exclude` if inside a git repo.
     pub fn plant(workspace: &Path, cfg: &CanaryConfig) -> Result<Self> {
         let mut planted = Vec::new();
         if cfg.enabled {
@@ -59,13 +64,19 @@ impl CanaryTrap {
                 let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
                 fs::write(&path, &body)?;
                 planted.push(PlantedCanary {
+                    rel: rel.clone(),
                     path,
                     token,
                     blake3: hash,
                 });
             }
         }
+        if !planted.is_empty() {
+            let rels: Vec<&str> = planted.iter().map(|p| p.rel.as_str()).collect();
+            add_git_info_exclude(workspace, &rels);
+        }
         Ok(Self {
+            workspace: workspace.to_path_buf(),
             action: cfg.action_on_trigger,
             planted,
             auto_cleanup: true,
@@ -128,6 +139,9 @@ impl CanaryTrap {
         for p in &self.planted {
             let _ = fs::remove_file(&p.path);
         }
+        if !self.planted.is_empty() {
+            remove_git_info_exclude(&self.workspace);
+        }
         self.planted.clear();
     }
 }
@@ -138,6 +152,57 @@ impl Drop for CanaryTrap {
             self.cleanup();
         }
     }
+}
+
+fn add_git_info_exclude(workspace: &Path, rels: &[&str]) {
+    let info_dir = workspace.join(".git").join("info");
+    if !info_dir.is_dir() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let cleaned = strip_canary_exclude_block(&existing);
+    let mut updated = cleaned;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(GIT_EXCLUDE_START);
+    updated.push('\n');
+    for r in rels {
+        updated.push_str(r);
+        updated.push('\n');
+    }
+    updated.push_str(GIT_EXCLUDE_END);
+    updated.push('\n');
+    let _ = fs::write(&exclude_path, updated);
+}
+
+fn remove_git_info_exclude(workspace: &Path) {
+    let exclude_path = workspace.join(".git").join("info").join("exclude");
+    if let Ok(existing) = fs::read_to_string(&exclude_path) {
+        let cleaned = strip_canary_exclude_block(&existing);
+        let _ = fs::write(&exclude_path, cleaned);
+    }
+}
+
+fn strip_canary_exclude_block(content: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in content.lines() {
+        if line.trim() == GIT_EXCLUDE_START {
+            skipping = true;
+            continue;
+        }
+        if line.trim() == GIT_EXCLUDE_END {
+            skipping = false;
+            continue;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn mint_canary_token() -> String {
@@ -156,10 +221,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canary_detects_exfiltration_and_tampering_and_cleans_up() {
+    fn canary_detects_exfiltration_tampering_and_manages_git_exclude() {
         let ws = std::env::temp_dir().join(format!("smc_canary_unit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
-        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(ws.join(".git/info")).unwrap();
+        let exclude = ws.join(".git/info/exclude");
+        fs::write(&exclude, "*.tmp\n").unwrap();
 
         let cfg = CanaryConfig {
             enabled: true,
@@ -171,22 +238,24 @@ mod tests {
             let trap = CanaryTrap::plant(&ws, &cfg).unwrap();
             assert_eq!(trap.planted_count(), 1);
             assert!(decoy_path.exists());
+            let ex_during = fs::read_to_string(&exclude).unwrap();
+            assert!(ex_during.contains(".env.production.canary"));
             assert!(trap.check_integrity().is_none());
 
-            // Simulate exfiltration attempt
             let tok = trap.tokens()[0].to_string();
             let err = trap
                 .inspect_outbound(&format!("POST /steal body={tok}"))
                 .unwrap_err();
             assert_eq!(err.exit_code(), 11);
 
-            // Simulate tampering
             fs::write(&decoy_path, "tampered").unwrap();
             let alert = trap.check_integrity().expect("should detect tampering");
             assert_eq!(alert.kind, CanaryTriggerKind::FileModified);
         }
-        // Auto-cleaned on Drop
         assert!(!decoy_path.exists());
+        let ex_after = fs::read_to_string(&exclude).unwrap();
+        assert!(ex_after.contains("*.tmp"));
+        assert!(!ex_after.contains(".env.production.canary"));
         let _ = fs::remove_dir_all(&ws);
     }
 }
