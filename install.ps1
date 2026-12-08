@@ -1,12 +1,12 @@
 # ShellMind Cage (smc) — Tag-Pinned, SHA256-Verified Installer (Windows x86_64)
 # Usage:
 #   irm https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.ps1 | iex
-#   $env:SMC_VERSION = "v2.1.0"; irm https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.ps1 | iex
+#   $env:SMC_VERSION = "v3.0.0"; irm https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
 $Repo = "qira-dev/ShellMind-Cage"
-$Version = if ($env:SMC_VERSION) { $env:SMC_VERSION } else { "v2.1.0" }
+$Version = if ($env:SMC_VERSION) { $env:SMC_VERSION } else { "v3.0.0" }
 $InstallDir = if ($env:SMC_INSTALL_DIR) { $env:SMC_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
 $Asset = "smc-windows-x86_64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"

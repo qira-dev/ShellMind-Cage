@@ -58,6 +58,41 @@ pub struct VerifyReport {
     pub merkle_root: String,
 }
 
+/// Persistent Ed25519 signing key store (`<config_dir>/audit.key`, mode `0600` on Unix).
+pub struct AuditKeyStore;
+
+impl AuditKeyStore {
+    pub fn load_or_create(dir: &Path) -> Result<SigningKey> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let key_path = dir.join("audit.key");
+        if key_path.exists() {
+            let raw = fs::read_to_string(&key_path)?;
+            let bytes = B64
+                .decode(raw.trim())
+                .map_err(|e| SmcError::Runtime(format!("corrupt audit.key: {e}")))?;
+            let seed: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| SmcError::Runtime("audit.key must decode to 32 bytes".into()))?;
+            return Ok(SigningKey::from_bytes(&seed));
+        }
+        let sk = SigningKey::generate(&mut OsRng);
+        let encoded = B64.encode(sk.to_bytes());
+        fs::write(&key_path, encoded)?;
+        set_mode_0600(&key_path);
+        Ok(sk)
+    }
+
+    #[must_use]
+    pub fn public_key_b64(sk: &SigningKey) -> String {
+        B64.encode(sk.verifying_key().to_bytes())
+    }
+}
+
 pub struct MerkleAuditLog {
     receipt: AuditReceipt,
     signing_key: Option<SigningKey>,
@@ -66,13 +101,20 @@ pub struct MerkleAuditLog {
 impl MerkleAuditLog {
     #[must_use]
     pub fn new(session_id: impl Into<String>, sign_ed25519: bool) -> Self {
-        let (signing_key, public_key_b64) = if sign_ed25519 {
-            let sk = SigningKey::generate(&mut OsRng);
-            let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
-            (Some(sk), Some(pk_b64))
+        let sk = if sign_ed25519 {
+            Some(SigningKey::generate(&mut OsRng))
         } else {
-            (None, None)
+            None
         };
+        Self::with_signing_key(session_id, sk)
+    }
+
+    #[must_use]
+    pub fn with_signing_key(
+        session_id: impl Into<String>,
+        signing_key: Option<SigningKey>,
+    ) -> Self {
+        let public_key_b64 = signing_key.as_ref().map(AuditKeyStore::public_key_b64);
 
         Self {
             receipt: AuditReceipt {
@@ -159,6 +201,20 @@ impl AuditReceipt {
         fs::write(path, encoded)?;
         set_mode_0600(path);
         Ok(())
+    }
+
+    /// Verify receipt integrity AND enforce that it was signed by the exact pinned Ed25519 public key (base64).
+    pub fn verify_with_pinned_pubkey(&self, expected_pubkey_b64: &str) -> Result<VerifyReport> {
+        let expected = expected_pubkey_b64.trim();
+        match self.public_key_b64.as_deref() {
+            Some(actual) if actual == expected => self.verify(),
+            Some(actual) => Err(SmcError::Policy(format!(
+                "audit receipt public key mismatch: expected '{expected}', found '{actual}'"
+            ))),
+            None => Err(SmcError::Policy(
+                "audit receipt is unsigned but a pinned --pubkey was required".into(),
+            )),
+        }
     }
 
     pub fn verify(&self) -> Result<VerifyReport> {

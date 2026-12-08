@@ -19,5 +19,6 @@ rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smc-core = { path = "../smc-core" }
+smc-governor = { path = "../smc-governor" }
 smc-policy = { path = "../smc-policy" }
 zeroize.workspace = true

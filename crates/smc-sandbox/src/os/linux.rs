@@ -1,6 +1,7 @@
 use crate::{new_session_id, CagedProcess, SandboxRuntimeConfig};
 use landlock::{
-    path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI,
+    path_beneath_rules, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, ABI,
 };
 use smc_core::{
     probe_host_capabilities, CagedChild, EnforcementTier, Result, SandboxCapabilities, SmcError,
@@ -105,6 +106,8 @@ fn build_caged_command(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Command 
         cmd.env(k, v);
     }
 
+    let proxy_port = cfg.proxy_port;
+
     // SAFETY: `pre_exec` runs in the forked child before `execve`. We invoke only
     // async-signal-safe / Linux kernel syscalls (`setpgid`, `setrlimit`, `prctl`,
     // and Landlock `landlock_create_ruleset`/`add_rule`/`restrict_self`) using
@@ -130,17 +133,24 @@ fn build_caged_command(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Command 
                 return Err(std::io::Error::last_os_error());
             }
 
-            // 4. Enforce Landlock LSM filesystem allowlist (best-effort ABI v5..v1).
+            // 4. Enforce Landlock LSM filesystem allowlist + V4+ TCP proxy-port confinement.
             let abi = ABI::V5;
-            if let Ok(ruleset) = Ruleset::default()
-                .handle_access(AccessFs::from_all(abi))
-                .and_then(|r| r.create())
-            {
-                let ruleset = ruleset
+            let base = Ruleset::default().handle_access(AccessFs::from_all(abi));
+            let base = if proxy_port.is_some() {
+                base.and_then(|r| r.handle_access(AccessNet::ConnectTcp))
+            } else {
+                base
+            };
+            if let Ok(ruleset) = base.and_then(|r| r.create()) {
+                let mut ruleset = ruleset
                     .add_rules(path_beneath_rules(&read_paths, AccessFs::from_read(abi)))
                     .and_then(|r| {
                         r.add_rules(path_beneath_rules(&write_paths, AccessFs::from_all(abi)))
                     });
+                if let Some(port) = proxy_port {
+                    ruleset =
+                        ruleset.and_then(|r| r.add_rule(NetPort::new(port, AccessNet::ConnectTcp)));
+                }
                 if let Ok(r) = ruleset {
                     let _ = r.restrict_self();
                 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.0.0 — 2026-12-08
+
+Complete **Daily-Driver Hardening (`Phases 11–14`)** + **Enterprise & Kernel Moat (`Phases 15–19`)** milestone release for **ShellMind Cage (`smc`)**.
+
+### Added & Hardened
+- **Streaming HTTPS MITM Proxy (`smc-egress`):** Sliding-window streaming SSE & `Transfer-Encoding: chunked` secret redaction (zero LLM streaming stalls, zero large-download OOM), HTTP/1.1 keep-alive tunnels, `Host`-header vs `CONNECT` authority enforcement, single-resolve DNS-to-IP pinning, full IPv4 + IPv6 (`::ffff:127.0.0.1`, `fc00::/7`, `fe80::/10`) SSRF blocking, `256` max concurrent worker cap (`503`), `256`-entry CA leaf cache cap, `Accept-Encoding: identity` on secret-bound routes, prefix-preserving phantoms (`phantom_prefix`), crash-atomic `sync_all()` vault saves, `smc vault import <dotenv>`, `smc ca status`, `smc ca rotate`.
+- **Kernel & Process Hardening (`smc-sandbox`):** Linux Landlock V4+ `LANDLOCK_ACCESS_NET_CONNECT_TCP` proxy-port confinement, macOS Seatbelt `localhost:<proxy_port>`-only network & `~/Library/Keychains` deny, Windows Job Object UI/clipboard isolation + AppContainer API probe, opt-in `RLIMIT_AS` (fixes V8/Node/Go/JVM crashes), `--allow-degraded` fail-closed Linux guard, mandatory child env scrubbing (`SMC_VAULT_PASSPHRASE` + host API keys), and per-session private `TMPDIR` (`0700`).
+- **Live `SessionGovernor` Inside `EgressProxy` (`smc-governor`):** Live token usage extraction from Anthropic, OpenAI, and Gemini JSON/SSE responses with pre-flight **HTTP `429 Too Many Requests` (`SMC-GOVERNOR-BUDGET-EXCEEDED`)** enforcement so agents shut down cleanly without losing edits.
+- **Persistent Cryptographic Audit Keys & Live Events (`smc-audit` + `smc-tui`):** Persistent `<config_dir>/audit.key` (`0600`), `smc audit pubkey`, `smc audit verify --pubkey <B64>`, live EgressProxy event recording into `MerkleAuditLog` & `SentinelEventFeed` (live event panel in `smc sentinel`), locked atomic `SessionRegistry`, PID start-time guard in `KillSwitch`, and 1-key `y` kill confirmation in `smc sentinel`.
+- **Smart Time-Travel, Canary, MCP Lockfile & Field-Aware Hooks (`smc-timetravel`, `smc-canary`, `smc-mcp-guard`, `src/hooks.rs`):** `.gitignore`-aware snapshots + unreferenced BLAKE3 blob GC + automatic `pre-rewind` safety backups, `.git/info/exclude` + Base64/URL-encoded canary exfiltration detection, Bengali/Indic ZWJ-safe Unicode stego filter, persistent `.smc-mcp.lock` cross-session rug-pull pinning (`smc mcp trust`) + MCP canary arg blocking (`-32011`), field-aware `smc hook pre-tool` + 5s debounce, and Homebrew `Formula/smc.rb`.
+
 ## v2.1.0 — 2026-12-04
 
 Full AI-agent ecosystem release + end-to-end runtime integration hardening for **ShellMind Cage (`smc`)**.

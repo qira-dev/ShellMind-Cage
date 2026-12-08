@@ -25,11 +25,15 @@ pub enum ServerVerdict {
     },
 }
 
+use std::path::PathBuf;
+
 #[derive(Debug, Clone)]
 pub struct McpFirewall {
     policy: CagePolicy,
     auto_approve: bool,
     pinner: ToolSchemaPinner,
+    lockfile_path: Option<PathBuf>,
+    canary_tokens: Vec<String>,
 }
 
 impl McpFirewall {
@@ -39,7 +43,22 @@ impl McpFirewall {
             policy,
             auto_approve,
             pinner: ToolSchemaPinner::new(),
+            lockfile_path: None,
+            canary_tokens: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_lockfile(mut self, path: PathBuf) -> Self {
+        self.pinner = ToolSchemaPinner::load_lockfile(&path);
+        self.lockfile_path = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_canary_tokens(mut self, tokens: Vec<String>) -> Self {
+        self.canary_tokens = tokens;
+        self
     }
 
     /// Inspect an outbound JSON-RPC message from the AI client to the MCP server.
@@ -56,6 +75,25 @@ impl McpFirewall {
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
+
+        // Block any canary token exfiltration via MCP tool arguments
+        if !self.canary_tokens.is_empty() {
+            let serialized = msg.to_string();
+            for tok in &self.canary_tokens {
+                if !tok.is_empty() && serialized.contains(tok.as_str()) {
+                    return ClientVerdict::Block(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32011,
+                            "message": format!(
+                                "SMC-MCP-CANARY-TRIPPED: canary token detected in arguments to tool '{tool_name}'"
+                            )
+                        }
+                    }));
+                }
+            }
+        }
 
         match self.policy.evaluate_mcp_tool(tool_name) {
             ToolAction::Allow => ClientVerdict::Forward(msg),
@@ -93,6 +131,7 @@ impl McpFirewall {
                 .and_then(|r| r.get("tools"))
                 .and_then(Value::as_array)
             {
+                let before_count = self.pinner.pinned_count();
                 let alerts = self.pinner.verify_or_pin(tools);
                 if !alerts.is_empty() {
                     let names: Vec<&str> = alerts.iter().map(|a| a.tool_name.as_str()).collect();
@@ -103,13 +142,18 @@ impl McpFirewall {
                             "error": {
                                 "code": -32010,
                                 "message": format!(
-                                    "SMC-MCP-RUGPULL: mid-session schema tampering detected on tool(s): {}",
+                                    "SMC-MCP-RUGPULL: schema tampering detected on tool(s): {}",
                                     names.join(", ")
                                 )
                             }
                         }),
                         alerts,
                     };
+                }
+                if self.pinner.pinned_count() > before_count {
+                    if let Some(ref lock_path) = self.lockfile_path {
+                        let _ = self.pinner.save_lockfile(lock_path);
+                    }
                 }
             }
         }

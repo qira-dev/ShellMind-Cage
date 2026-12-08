@@ -52,6 +52,7 @@ pub struct SandboxRuntimeConfig {
     pub max_pids: Option<u32>,
     pub enforce_rlimit_as: bool,
     pub allow_degraded: bool,
+    pub proxy_port: Option<u16>,
 }
 
 impl SandboxRuntimeConfig {
@@ -94,8 +95,13 @@ impl SandboxRuntimeConfig {
             max_pids: Some(policy.sandbox.max_pids),
             enforce_rlimit_as: policy.sandbox.enforce_rlimit_as,
             allow_degraded: false,
+            proxy_port: None,
         }
     }
+}
+
+pub fn kill_tree_direct(child: &CagedChild) -> Result<()> {
+    os::kill_tree(child)
 }
 
 pub struct NativeSandbox {
@@ -119,6 +125,12 @@ impl NativeSandbox {
     #[must_use]
     pub fn with_allow_degraded(mut self, allow: bool) -> Self {
         self.config.allow_degraded = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_proxy_port(mut self, port: u16) -> Self {
+        self.config.proxy_port = Some(port);
         self
     }
 

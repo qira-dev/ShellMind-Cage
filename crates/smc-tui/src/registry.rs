@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use smc_core::{Result, SmcError, SmcPaths};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +15,34 @@ pub struct ActiveSession {
     pub workspace: PathBuf,
     pub preset: String,
     pub started_unix_ms: u128,
+    /// Linux `/proc/<pid>/stat` field 22 start ticks (prevents killing an unrelated reused PID).
+    #[serde(default)]
+    pub proc_start_ticks: Option<u64>,
+}
+
+/// Read the OS process start-time ticks for `pid` on Linux (`/proc/<pid>/stat` field 22).
+#[must_use]
+pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let after = stat.get(rparen + 2..)?;
+        // Field 3 is index 0 in `after`; field 22 (starttime) is index 19.
+        after.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+struct LockGuard(PathBuf);
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +61,51 @@ impl SessionRegistry {
         Self { path }
     }
 
+    fn lock(&self) -> Result<LockGuard> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let lock_path = self.path.with_extension("lock");
+        for _ in 0..100 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(LockGuard(lock_path));
+                }
+                Err(_) => {
+                    // Break stale lock older than 5 seconds
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .unwrap_or_default()
+                                > Duration::from_secs(5)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        // Fallback: remove stuck lock and acquire
+        let _ = fs::remove_file(&lock_path);
+        let _ = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path);
+        Ok(LockGuard(lock_path))
+    }
+
     pub fn load_all(&self) -> Result<Vec<ActiveSession>> {
         if !self.path.exists() {
             return Ok(Vec::new());
@@ -41,6 +117,11 @@ impl SessionRegistry {
     }
 
     pub fn save_all(&self, sessions: &[ActiveSession]) -> Result<()> {
+        let _guard = self.lock()?;
+        self.save_all_unlocked(sessions)
+    }
+
+    fn save_all_unlocked(&self, sessions: &[ActiveSession]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -48,26 +129,46 @@ impl SessionRegistry {
         }
         let encoded = serde_json::to_string_pretty(sessions)
             .map_err(|e| SmcError::Runtime(format!("session registry encode failed: {e}")))?;
-        fs::write(&self.path, encoded)?;
+        let tmp = self.path.with_extension(format!(
+            "tmp.{}.{:x}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+        }
+        set_mode_0600(&tmp);
+        fs::rename(&tmp, &self.path)?;
         set_mode_0600(&self.path);
         Ok(())
     }
 
-    pub fn register(&self, session: ActiveSession) -> Result<()> {
+    pub fn register(&self, mut session: ActiveSession) -> Result<()> {
+        if session.proc_start_ticks.is_none() {
+            session.proc_start_ticks = read_proc_start_ticks(session.pid);
+        }
+        let _guard = self.lock()?;
         let mut sessions = self.load_all().unwrap_or_default();
         sessions.retain(|s| s.session_id != session.session_id);
         sessions.push(session);
-        self.save_all(&sessions)
+        self.save_all_unlocked(&sessions)
     }
 
     pub fn unregister(&self, session_id: &str) -> Result<()> {
+        let _guard = self.lock()?;
         let mut sessions = self.load_all().unwrap_or_default();
         sessions.retain(|s| s.session_id != session_id);
-        self.save_all(&sessions)
+        self.save_all_unlocked(&sessions)
     }
 
-    /// Returns only sessions whose OS PID is currently alive, pruning stale entries.
+    /// Returns only sessions whose OS PID is currently alive (and matches start ticks if known), pruning stale entries.
     pub fn list_live(&self) -> Result<Vec<ActiveSession>> {
+        let _guard = self.lock()?;
         let all = self.load_all()?;
         if all.is_empty() {
             return Ok(Vec::new());
@@ -77,9 +178,19 @@ impl SessionRegistry {
         sys.refresh_processes(ProcessesToUpdate::Some(&pids), true);
         let live: Vec<ActiveSession> = all
             .into_iter()
-            .filter(|s| sys.process(Pid::from_u32(s.pid)).is_some())
+            .filter(|s| {
+                if sys.process(Pid::from_u32(s.pid)).is_none() {
+                    return false;
+                }
+                if let (Some(expected), Some(actual)) =
+                    (s.proc_start_ticks, read_proc_start_ticks(s.pid))
+                {
+                    return expected == actual;
+                }
+                true
+            })
             .collect();
-        let _ = self.save_all(&live);
+        let _ = self.save_all_unlocked(&live);
         Ok(live)
     }
 }

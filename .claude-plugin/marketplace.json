@@ -12,7 +12,7 @@
       "name": "shellmind-cage",
       "source": "./",
       "description": "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox, Phantom-Token HTTPS MITM Proxy, MCP Firewall, BLAKE3 Time-Travel Checkpoints, Live Canary Tripwire, Ed25519 Merkle Audit & Read-Only MCP Server.",
-      "version": "2.1.0",
+      "version": "3.0.0",
       "author": {
         "name": "Qira-Dev",
         "url": "https://github.com/qira-dev/ShellMind-Cage"

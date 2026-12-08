@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use smc_core::{Result, SmcError};
+use std::fs;
+use std::path::Path;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RugPullAlert {
     pub tool_name: String,
@@ -10,7 +14,7 @@ pub struct RugPullAlert {
 }
 
 /// Pins BLAKE3 hashes of MCP tool schemas (`name`, `description`, `inputSchema`)
-/// on first `tools/list` and alerts if any tool definition mutates mid-session.
+/// on first `tools/list` and alerts if any tool definition mutates mid-session or across sessions.
 #[derive(Debug, Default, Clone)]
 pub struct ToolSchemaPinner {
     pinned: BTreeMap<String, String>,
@@ -20,6 +24,29 @@ impl ToolSchemaPinner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load persistent BLAKE3 schema pins from `.smc-mcp.lock` if present.
+    #[must_use]
+    pub fn load_lockfile(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::new();
+        };
+        let pinned: BTreeMap<String, String> = serde_json::from_str(&raw).unwrap_or_default();
+        Self { pinned }
+    }
+
+    /// Persist all pinned BLAKE3 schema hashes to `.smc-mcp.lock`.
+    pub fn save_lockfile(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let encoded = serde_json::to_string_pretty(&self.pinned)
+            .map_err(|e| SmcError::Runtime(format!("lockfile encode failed: {e}")))?;
+        fs::write(path, encoded)?;
+        Ok(())
     }
 
     #[must_use]

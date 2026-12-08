@@ -129,6 +129,7 @@ fn https_connect_mitm_swaps_phantom_and_redacts_echoed_secret() {
         canary_tokens: Vec::new(),
         on_tripwire: None,
         on_event: None,
+        governor: None,
     };
     let mut proxy = EgressProxy::start(proxy_cfg, policy, registry).unwrap();
 
@@ -234,6 +235,7 @@ fn live_canary_exfiltration_tripwire_kills_running_process_tree() {
         canary_tokens: vec![token.clone()],
         on_tripwire: Some(on_tripwire),
         on_event: None,
+        governor: None,
     };
     let mut proxy = EgressProxy::start(proxy_cfg, policy, PhantomRegistry::new()).unwrap();
 

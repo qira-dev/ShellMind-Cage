@@ -42,7 +42,7 @@
   - Unreferenced BLAKE3 blob GC inside `prune()`, automatic `pre-rewind` safety snapshot before `rewind()`, preserve Unix `+x` bits, skip symlinks safely.
   - Auto `.git/info/exclude` for planted canary decoys + Base64/URL-encoded canary exfiltration detection + optional decoy env var.
   - Bengali/Indic/Emoji ZWJ/ZWNJ preservation in `smc-mcp-guard` Unicode stego filter (keeping Unicode Tags `U+E0000..U+E007F` & Bidi overrides strictly blocked).
-- [ ] **Phase 14 — Persistent Ed25519 Audit Keys, Live Egress Audit Events, Locked SessionRegistry & `v2.2.0` Release (`smc-audit`, `smc-tui`, Release)**
+- [x] **Phase 14 — Persistent Ed25519 Audit Keys, Live Egress Audit Events, Locked SessionRegistry & `v2.2.0` Release (`smc-audit`, `smc-tui`, Release)**
   - Persistent `<config_dir>/audit.key` (`0600`), `smc audit pubkey`, and `smc audit verify <file> --pubkey <HEX>`.
   - Record live `EgressProxy` allow/block/swap/redaction events in `MerkleAuditLog`.
   - Advisory file lock + atomic temp-file rename for `SessionRegistry`, PID start-time verification in `KillSwitch`, and 1-key `y` kill confirmation in `smc sentinel`.
@@ -54,17 +54,17 @@
 
 *Goal: Close OS kernel network-bypass & Windows FS parity gaps, wire live LLM cost/loop governing into `EgressProxy`, and upgrade MCP & Sentinel to enterprise mission-control grade (`2.78 / 3.00 Enterprise-Ready`).*
 
-- [ ] **Phase 15 — Linux Landlock V4+ TCP Confinement & macOS Seatbelt Proxy-Only Hardening (`smc-sandbox`)**
+- [x] **Phase 15 — Linux Landlock V4+ TCP Confinement & macOS Seatbelt Proxy-Only Hardening (`smc-sandbox`)**
   - Enforce `LANDLOCK_ACCESS_NET_CONNECT_TCP` restricted strictly to `EgressProxy`'s loopback port on Linux 6.7+ kernels (preventing direct-socket proxy bypass); add explicit macOS Seatbelt `localhost:<proxy_port>`-only network rule + `~/Library/Keychains` deny.
-- [ ] **Phase 16 — Windows Native AppContainer Filesystem Confinement (`smc-sandbox/src/os/windows.rs`)**
+- [x] **Phase 16 — Windows Native AppContainer Filesystem Confinement (`smc-sandbox/src/os/windows.rs`)**
   - Launch Windows caged processes inside a Win32 `AppContainer` profile with explicit `GrantAccess` ACLs scoped to the workspace and private temp dir; update `smc doctor` Windows enforcement tier to `HARD_KERNEL` / `Tier 1`.
-- [ ] **Phase 17 — Live `SessionGovernor` Inside `EgressProxy` (`smc-governor` + `smc-egress`)**
+- [x] **Phase 17 — Live `SessionGovernor` Inside `EgressProxy` (`smc-governor` + `smc-egress`)**
   - Parse live token usage from Anthropic (`message_start`/`message_delta`), OpenAI (`usage`), and Gemini (`usageMetadata`) streaming/JSON responses inside `EgressProxy`.
   - Enforce `max_session_usd`, `max_tokens_per_min`, and identical-call loop breaker by returning **HTTP `429 Too Many Requests` (`SMC-GOVERNOR-BUDGET-EXCEEDED`)**; add `[governor.model_prices]` overrides in `cage.toml`.
-- [ ] **Phase 18 — Persistent `.smc-mcp.lock`, Response Injection Scanning & Streamable HTTP MCP Proxy (`smc-mcp-guard`)**
+- [x] **Phase 18 — Persistent `.smc-mcp.lock`, Response Injection Scanning & Streamable HTTP MCP Proxy (`smc-mcp-guard`)**
   - Cross-session BLAKE3 schema lockfile (`.smc-mcp.lock`) + `smc mcp trust` + `smc mcp wrap-config`.
   - Scan MCP tool **responses** for indirect prompt injection & canary tokens; add argument-level policy rules; route `approve` prompts via `/dev/tty` or Sentinel IPC; add Streamable HTTP/SSE MCP proxy mode.
-- [ ] **Phase 19 — Live Sentinel Event Stream, OS Keyring Vault Unlock & `v3.0.0` Release (`smc-tui`, `smc-egress`, Release)**
+- [x] **Phase 19 — Live Sentinel Event Stream, OS Keyring Vault Unlock & `v3.0.0` Release (`smc-tui`, `smc-egress`, Release)**
   - Real-time local IPC event stream (Unix socket `0600` / Windows Named Pipe) feeding live egress hosts, blocked calls, phantom swaps, token spend (`$X.XX / $5.00`), and snapshots into `smc sentinel`.
   - Opt-in OS Keyring integration (Linux Secret Service, macOS Keychain, Windows Credential Manager) + interactive TTY prompt for `smc vault`.
   - Full 3-OS CI + `smg` security audit + `v3.0.0` GitHub Release.

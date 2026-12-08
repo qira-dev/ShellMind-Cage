@@ -86,6 +86,22 @@ impl SessionGovernor {
         }
     }
 
+    #[must_use]
+    pub fn current_spend_usd(&self) -> f64 {
+        self.total_cost_usd
+    }
+
+    /// Pre-flight check before forwarding an outbound LLM API request.
+    pub fn check_budget_ok(&self) -> Result<()> {
+        if self.total_cost_usd > self.config.max_session_usd {
+            return Err(SmcError::GovernorTripped(format!(
+                "session budget exceeded: ${:.4} > max_session_usd ${:.2}",
+                self.total_cost_usd, self.config.max_session_usd
+            )));
+        }
+        Ok(())
+    }
+
     pub fn record_llm_usage(
         &mut self,
         model: &str,
@@ -163,6 +179,72 @@ impl SessionGovernor {
                 break;
             }
         }
+    }
+}
+
+/// Extract `(model, input_tokens, output_tokens)` from Anthropic, OpenAI, or Gemini JSON/SSE payloads.
+#[must_use]
+pub fn extract_usage_from_payload(bytes: &[u8]) -> Option<(String, u64, u64)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut model = String::from("unknown");
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    // Scan either a single JSON document or SSE `data: {...}` lines
+    for raw_line in text.lines() {
+        let candidate = raw_line
+            .trim()
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or_else(|| raw_line.trim());
+        if !candidate.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) else {
+            continue;
+        };
+        if let Some(m) = v
+            .get("model")
+            .or_else(|| v.get("message").and_then(|msg| msg.get("model")))
+            .and_then(|x| x.as_str())
+        {
+            model = m.to_string();
+        }
+        // Anthropic / OpenAI usage object
+        let usage_obj = v
+            .get("usage")
+            .or_else(|| v.get("message").and_then(|msg| msg.get("usage")));
+        if let Some(u) = usage_obj {
+            if let Some(i) = u
+                .get("input_tokens")
+                .or_else(|| u.get("prompt_tokens"))
+                .and_then(|x| x.as_u64())
+            {
+                input_tokens = input_tokens.max(i);
+            }
+            if let Some(o) = u
+                .get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+                .and_then(|x| x.as_u64())
+            {
+                output_tokens = output_tokens.max(o);
+            }
+        }
+        // Google Gemini usageMetadata
+        if let Some(gm) = v.get("usageMetadata") {
+            if let Some(i) = gm.get("promptTokenCount").and_then(|x| x.as_u64()) {
+                input_tokens = input_tokens.max(i);
+            }
+            if let Some(o) = gm.get("candidatesTokenCount").and_then(|x| x.as_u64()) {
+                output_tokens = output_tokens.max(o);
+            }
+        }
+    }
+
+    if input_tokens > 0 || output_tokens > 0 {
+        Some((model, input_tokens, output_tokens))
+    } else {
+        None
     }
 }
 

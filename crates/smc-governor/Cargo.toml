@@ -10,5 +10,6 @@ description = "Provider-aware LLM token/cost accounting, rate limits, and runawa
 [dependencies]
 blake3.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smc-core = { path = "../smc-core" }
 smc-policy = { path = "../smc-policy" }

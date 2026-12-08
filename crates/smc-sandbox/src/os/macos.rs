@@ -56,7 +56,18 @@ pub(crate) fn generate_sbpl_profile(cfg: &SandboxRuntimeConfig) -> String {
             "(deny file-read* (subpath \"{escaped}\"))\n(deny file-write* (subpath \"{escaped}\"))\n"
         ));
     }
-    if cfg.deny_network_outbound {
+    if let Ok(home) = std::env::var("HOME") {
+        let keychains = Path::new(&home).join("Library/Keychains");
+        let kc_esc = escape_sbpl_path(&keychains);
+        sbpl.push_str(&format!(
+            "(deny file-read* (subpath \"{kc_esc}\"))\n(deny file-write* (subpath \"{kc_esc}\"))\n"
+        ));
+    }
+    if let Some(port) = cfg.proxy_port {
+        sbpl.push_str(&format!(
+            "(deny network-outbound)\n(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+        ));
+    } else if cfg.deny_network_outbound {
         sbpl.push_str(
             "(deny network-outbound)\n(allow network-outbound (local ip \"localhost:*\"))\n",
         );

@@ -3,11 +3,12 @@ use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B6
 use base64::Engine;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use smc_core::{Result, SmcError};
+use smc_governor::{extract_usage_from_payload, SessionGovernor};
 use smc_policy::CagePolicy;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ pub struct ProxyConfig {
     pub canary_tokens: Vec<String>,
     pub on_tripwire: Option<TripwireCallback>,
     pub on_event: Option<EgressEventCallback>,
+    pub governor: Option<Arc<Mutex<SessionGovernor>>>,
 }
 
 impl Default for ProxyConfig {
@@ -50,6 +52,7 @@ impl Default for ProxyConfig {
             canary_tokens: Vec::new(),
             on_tripwire: None,
             on_event: None,
+            governor: None,
         }
     }
 }
@@ -534,6 +537,23 @@ fn prepare_outbound<W: Write>(
 
     let full_raw = format!("{head_rebuilt}{body}");
 
+    // Live Governor pre-flight budget check (returns HTTP 429 so agent exits cleanly without data loss)
+    if let Some(ref gov_arc) = cfg.governor {
+        if let Ok(gov) = gov_arc.lock() {
+            if let Err(err) = gov.check_budget_ok() {
+                let detail = err.to_string();
+                emit_event(cfg, "governor_trip", host, path, &detail);
+                let json_body = serde_json::json!({
+                    "error": "SMC-GOVERNOR-BUDGET-EXCEEDED",
+                    "detail": detail,
+                })
+                .to_string();
+                let _ = write_error(client, 429, &json_body);
+                return Ok(None);
+            }
+        }
+    }
+
     // Real-time canary token exfiltration check (raw + Base64 + URL-safe Base64 + percent-encoded)
     for variant in canary_variants {
         if !variant.is_empty() && full_raw.contains(variant.as_str()) {
@@ -661,6 +681,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
                         format!("redacted {hits} secret occurrence(s) in response"),
                     );
                 }
+                record_governor_usage(cfg, host, path, &final_body);
                 let mut out_head = format!("{status_line}\r\n");
                 for h in &resp_headers {
                     let lower = h.to_ascii_lowercase();
@@ -712,6 +733,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
             if decoded.is_empty() {
                 break;
             }
+            record_governor_usage(cfg, host, path, &decoded);
             pending.extend_from_slice(&decoded);
             flush_sliding_window(
                 client,
@@ -1102,10 +1124,38 @@ fn fix_content_length(resp: &[u8]) -> Vec<u8> {
     final_bytes
 }
 
+fn record_governor_usage(cfg: &ProxyConfig, host: &str, path: &str, chunk: &[u8]) {
+    let Some(ref gov_arc) = cfg.governor else {
+        return;
+    };
+    if let Some((model, in_tok, out_tok)) = extract_usage_from_payload(chunk) {
+        if let Ok(mut gov) = gov_arc.lock() {
+            match gov.record_llm_usage(&model, in_tok, out_tok) {
+                Ok(stats) => {
+                    emit_event(
+                        cfg,
+                        "llm_usage",
+                        host,
+                        path,
+                        format!(
+                            "model={model} in={in_tok} out={out_tok} total=${:.4}",
+                            stats.total_cost_usd
+                        ),
+                    );
+                }
+                Err(err) => {
+                    emit_event(cfg, "governor_trip", host, path, err.to_string());
+                }
+            }
+        }
+    }
+}
+
 fn write_error<W: Write>(client: &mut W, code: u16, msg: &str) -> Result<()> {
     let reason = match code {
         400 => "Bad Request",
         403 => "Forbidden",
+        429 => "Too Many Requests",
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",

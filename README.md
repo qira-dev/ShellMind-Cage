@@ -189,7 +189,7 @@ Or connect any MCP-compatible client (**Cursor, Windsurf, Codex, OpenClaw, AntiG
 | **Memory & Process Limits** | `RLIMIT_AS` + dedicated process group (`setpgid` / `killpg`) | Process group (`setpgid` / `killpg`) + Seatbelt rules | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, memory & process caps) |
 | **Egress & HTTPS MITM** | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) |
 | **Idle Freeze / Thaw** | `SIGSTOP` / `SIGCONT` + `/proc/<pid>/stat` state probe | `SIGSTOP` / `SIGCONT` | `NtSuspendProcess` / `NtResumeProcess` + `SetProcessWorkingSetSize` |
-| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `40/40` tests) |
+| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) |
 
 ---
 

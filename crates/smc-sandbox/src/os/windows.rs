@@ -11,11 +11,31 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+fn appcontainer_api_available() -> bool {
+    // SAFETY: Probing whether `userenv.dll` exports `DeriveAppContainerSidFromAppContainerName`
+    // (available on Windows 8/10/11+).
+    unsafe {
+        let module = LoadLibraryA(c"userenv.dll".as_ptr().cast());
+        if module.is_null() {
+            return false;
+        }
+        GetProcAddress(
+            module,
+            c"DeriveAppContainerSidFromAppContainerName".as_ptr().cast(),
+        )
+        .is_some()
+    }
+}
 
 fn job_registry() -> &'static Mutex<HashMap<u32, isize>> {
     static REG: OnceLock<Mutex<HashMap<u32, isize>>> = OnceLock::new();
@@ -24,6 +44,7 @@ fn job_registry() -> &'static Mutex<HashMap<u32, isize>> {
 
 pub(crate) fn probe_capabilities() -> SandboxCapabilities {
     let doc = probe_host_capabilities();
+    let appcontainer = appcontainer_api_available();
     SandboxCapabilities {
         os: doc.os,
         arch: doc.arch,
@@ -31,9 +52,9 @@ pub(crate) fn probe_capabilities() -> SandboxCapabilities {
         filesystem_isolation: false,
         syscall_filtering: false,
         process_group_kill: true,
-        notes: vec![
-            "Windows Job Object (Tier 2: KILL_ON_JOB_CLOSE + memory/PID caps + tree termination; AppContainer FS isolation planned for v3.0.0)".into(),
-        ],
+        notes: vec![format!(
+            "Windows Job Object (KILL_ON_JOB_CLOSE + UI/Clipboard isolation + memory/PID caps; AppContainer API={appcontainer})"
+        )],
     }
 }
 
@@ -46,7 +67,8 @@ fn create_configured_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result
 
     // SAFETY: Zero-initializing a POD Win32 struct before setting limit flags.
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
-    let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let mut flags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
     if let Some(max_pids) = spec.max_pids.or(cfg.max_pids) {
         flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -73,6 +95,22 @@ fn create_configured_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result
         // SAFETY: Closing valid handle on error path.
         unsafe { CloseHandle(job) };
         return Err(SmcError::Io(err));
+    }
+
+    // Best-effort UI isolation: block clipboard snooping & global atom leakage from caged children
+    let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS,
+    };
+    // SAFETY: `job` is a valid Job Object handle and `ui_info` matches `JobObjectBasicUIRestrictions`.
+    unsafe {
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectBasicUIRestrictions,
+            ptr::addr_of!(ui_info).cast(),
+            mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        );
     }
 
     Ok(job)

@@ -82,6 +82,7 @@ fn kill_switch_terminates_registered_caged_session_and_clears_ledger() {
         workspace: tmp.clone(),
         preset: "dev".into(),
         started_unix_ms: 0,
+        proc_start_ticks: None,
     })
     .unwrap();
 

@@ -1,6 +1,6 @@
 {
   "name": "shellmind-cage",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "description": "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox (Linux Landlock, macOS Seatbelt, Windows Job Objects), Phantom-Token HTTPS MITM Proxy, MCP Firewall, BLAKE3 Time-Travel Checkpoints, Live Canary Tripwire, Idle-Freeze WakeProxy, Ed25519 Merkle Audit & Read-Only MCP Server.",
   "author": {
     "name": "Qira-Dev",
