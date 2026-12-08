@@ -4,10 +4,10 @@ set -euo pipefail
 # ShellMind Cage (smc) — Tag-Pinned, SHA256-Verified Installer (Linux & macOS)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.sh | bash
-#   SMC_VERSION=v3.0.0 curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.sh | bash
+#   SMC_VERSION=v4.0.0 curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Cage/main/install.sh | bash
 
 REPO="qira-dev/ShellMind-Cage"
-VERSION="${SMC_VERSION:-v3.0.0}"
+VERSION="${SMC_VERSION:-v4.0.0}"
 INSTALL_DIR="${SMC_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"

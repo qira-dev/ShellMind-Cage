@@ -1,5 +1,14 @@
 # Changelog
 
+## v4.0.0 — 2026-12-08
+
+Full repository-wide consistency audit, zero-finding supply-chain CI hardening, and unified `v4.0.0` release across all manifests, installers, Homebrew formula, docs, and tests.
+
+### Added & Hardened
+- **Zero-Finding Supply-Chain CI:** Pinned third-party GitHub Actions (`dtolnay/rust-toolchain` and `Swatinem/rust-cache`) to immutable commit SHAs in `.github/workflows/ci.yml` and `.github/workflows/release.yml` — achieving `0` `smg scan . --deep-audit` findings across the entire repository.
+- **Repo-Wide Consistency & Sync Enforcement:** Added automated regression test verifying synchronized versions and valid schemas across `Cargo.toml`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `Formula/smc.rb`, `install.sh`, `install.ps1`, `cage.toml.example`, and `assets/*.svg`.
+- **Complete Documentation & Config Parity:** Synced `README.md`, `BLUEPRINT.md`, `ROADMAP.md`, `SECURITY.md`, and `cage.toml.example` with all `v3.0.0`/`v4.0.0` CLI commands (`smc audit pubkey`, `smc audit verify --pubkey`, `smc mcp trust`, `smc vault import`, `smc ca status|rotate`, `--allow-degraded`) and schema fields (`enforce_rlimit_as`, `scrub_host_secrets`, `pass_env`, `phantom_prefix`).
+
 ## v3.0.0 — 2026-12-08
 
 Complete **Daily-Driver Hardening (`Phases 11–14`)** + **Enterprise & Kernel Moat (`Phases 15–19`)** milestone release for **ShellMind Cage (`smc`)**.

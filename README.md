@@ -185,11 +185,11 @@ Or connect any MCP-compatible client (**Cursor, Windsurf, Codex, OpenClaw, AntiG
 
 | Subsystem | Linux (All Distros, Rootless) | macOS (Apple Silicon & Intel) | Windows (10 / 11) |
 | :--- | :--- | :--- | :--- |
-| **Filesystem Isolation** | Landlock LSM (`V1`–`V5` ABI auto-negotiation) + `PR_SET_NO_NEW_PRIVS` | Seatbelt SBPL (`sandbox-exec`) workspace & deny-path profile | Win32 Job Object confinement + policy workspace scoping |
-| **Memory & Process Limits** | `RLIMIT_AS` + dedicated process group (`setpgid` / `killpg`) | Process group (`setpgid` / `killpg`) + Seatbelt rules | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, memory & process caps) |
-| **Egress & HTTPS MITM** | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) | Local `EgressProxy` + `LocalMitmCa` (`rustls` + `rcgen`) |
-| **Idle Freeze / Thaw** | `SIGSTOP` / `SIGCONT` + `/proc/<pid>/stat` state probe | `SIGSTOP` / `SIGCONT` | `NtSuspendProcess` / `NtResumeProcess` + `SetProcessWorkingSetSize` |
-| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `53/53` tests) |
+| **Filesystem Isolation** | Landlock LSM (`V1`–`V5` ABI + V4+ TCP proxy-port confinement) + `PR_SET_NO_NEW_PRIVS` | Seatbelt SBPL (`sandbox-exec`) workspace, `~/Library/Keychains` deny & `localhost:<port>` network lock | Win32 Job Object (`KILL_ON_JOB_CLOSE`, UI/clipboard isolation, memory/PID caps; AppContainer API probed) |
+| **Memory & Process Limits** | Opt-in `RLIMIT_AS` (V8/Node/Go safe) + private `TMPDIR` + child env scrubbing + `setpgid`/`killpg` | Private `TMPDIR` + child env scrubbing + process group (`setpgid` / `killpg`) | Win32 Job Object + private `TMPDIR` + child env scrubbing |
+| **Egress & HTTPS MITM** | Streaming SSE/chunked `EgressProxy` + `LocalMitmCa` + IPv4/IPv6 SSRF & live `HTTP 429` Governor | Streaming SSE/chunked `EgressProxy` + `LocalMitmCa` + IPv4/IPv6 SSRF & live `HTTP 429` Governor | Streaming SSE/chunked `EgressProxy` + `LocalMitmCa` + IPv4/IPv6 SSRF & live `HTTP 429` Governor |
+| **Idle Freeze / Thaw** | `SIGSTOP` / `SIGCONT` + `/proc/<pid>/stat` state & start-time guard | `SIGSTOP` / `SIGCONT` | `NtSuspendProcess` / `NtResumeProcess` + `SetProcessWorkingSetSize` |
+| **CI Verification** | `ubuntu-latest` (`fmt`, `clippy -D warnings`, `54/54` tests) | `macos-latest` (`fmt`, `clippy -D warnings`, `54/54` tests) | `windows-latest` (`fmt`, `clippy -D warnings`, `54/54` tests) |
 
 ---
 
@@ -293,17 +293,17 @@ smc audit export run.audit.json --format sarif --output audit.sarif
 | `smc init` | Generate canonical `cage.toml` policy | `--preset <dev\|strict\|ci\|paranoid>`, `-o/--output`, `--force` |
 | `smc doctor` | Probe OS sandbox, freeze & path readiness | `--json` |
 | `smc policy check` | Fail-closed `cage.toml` schema validation | `-f/--file <cage.toml>` |
-| `smc run -- <CMD>` | Run command in OS sandbox + live `EgressProxy` + `SessionRegistry` | `-p/--policy`, `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy` |
-| `smc wrap <AGENT>` | Hardened zero-config wrapper (`claude`, `codex`, `cursor`, `openclaw`) | `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy`, `--dry-run` |
-| `smc sentinel` | Launch live `ratatui` Sentinel control room | `--once` (non-interactive snapshot) |
-| `smc kill` | Sub-5ms Kill-Switch terminating caged process trees | `--session <ID>`, `--all` |
-| `smc ca export` | Export local ECDSA P-256 Root CA PEM certificate | `-o/--out <FILE>` |
-| `smc vault <set\|list\|rm>` | Manage Argon2id + XChaCha20-Poly1305 credential vault | `--value`, `--vault <PATH>` (uses `SMC_VAULT_PASSPHRASE`) |
-| `smc mcp <proxy\|serve>` | Stdio MCP firewall (`proxy`) or read-only Cage MCP server (`serve`) | `-p/--policy`, `--preset`, `--auto-approve`, `-w/--workspace` |
-| `smc hook <pre-tool\|session-start>` | Pure-Rust Claude Code / Cursor lifecycle hooks | Reads hook JSON from stdin, emits `hookSpecificOutput` JSON |
+| `smc run -- <CMD>` | Run command in OS sandbox + streaming `EgressProxy` + live `SessionGovernor` + `SessionRegistry` | `-p/--policy`, `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy`, `--allow-degraded` |
+| `smc wrap <AGENT>` | Hardened zero-config wrapper (`claude`, `codex`, `cursor`, `openclaw`) | `--preset`, `-w/--workspace`, `--checkpoint`, `--canary`, `--audit`, `--vault`, `--no-proxy`, `--allow-loopback-proxy`, `--allow-degraded`, `--dry-run` |
+| `smc sentinel` | Launch live `ratatui` Sentinel control room + Live Event Stream (`k` kill confirms `y`) | `--once` (non-interactive snapshot) |
+| `smc kill` | Sub-5ms Kill-Switch terminating caged process trees (with PID start-time guard) | `--session <ID>`, `--all` |
+| `smc ca <export\|status\|rotate>` | Export, inspect, or rotate the local ECDSA P-256 Root CA PEM certificate | `-o/--out <FILE>` |
+| `smc vault <set\|list\|rm\|import>` | Manage Argon2id + XChaCha20-Poly1305 credential vault or import `.env` files | `--value`, `--vault <PATH>` (uses `SMC_VAULT_PASSPHRASE`) |
+| `smc mcp <proxy\|serve\|trust>` | Stdio MCP firewall + `.smc-mcp.lock` (`proxy`), read-only MCP server (`serve`), or reset lockfile (`trust`) | `-p/--policy`, `--preset`, `--auto-approve`, `--lockfile`, `-w/--workspace` |
+| `smc hook <pre-tool\|session-start>` | Pure-Rust field-aware Claude Code / Cursor lifecycle hooks (with 5s checkpoint debounce) | Reads hook JSON from stdin, emits `hookSpecificOutput` JSON |
 | `smc governor check` | Evaluate LLM USD spend, token rate & loop caps | `--model`, `--input-tokens`, `--output-tokens`, `-p/--policy`, `--preset` |
 | `smc service <freeze\|wake\|status\|proxy>` | Suspend/resume idle PIDs or run auto-freeze TCP `WakeProxy` | `--listen`, `--target`, `--pid`, `--idle-after`, `--wake-timeout-ms` |
-| `smc audit <verify\|export>` | Verify Ed25519/BLAKE3 Merkle chain or export receipt | `--format <json\|markdown\|sarif>`, `-o/--output` |
+| `smc audit <verify\|pubkey\|export>` | Print pinned Ed25519 pubkey, verify Merkle chain (`--pubkey`), or export receipt | `--pubkey <B64>`, `--format <json\|markdown\|sarif>`, `-o/--output` |
 | `smc snapshot` | Create or list BLAKE3 content-addressed snapshots | `-w/--workspace`, `-l/--label`, `--list` |
 | `smc rewind [STEP_ID]` | Diff or rewind workspace files & SQLite WAL DBs | `-w/--workspace`, `--diff` |
 | `smc replay <SESSION_ID>` | Deterministically replay recorded session offline | `-w/--workspace`, `--until <STEP>`, `--json` |

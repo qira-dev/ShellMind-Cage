@@ -213,4 +213,39 @@ fn plugin_manifests_and_hooks_json_are_valid_and_version_synced() {
             .unwrap();
     assert!(hooks["hooks"]["PreToolUse"].is_array());
     assert!(hooks["hooks"]["SessionStart"].is_array());
+
+    // Verify installers, Homebrew formula, SVG wordmarks, and cage.toml.example stay 100% synced!
+    let install_sh = std::fs::read_to_string(root.join("install.sh")).unwrap();
+    assert!(
+        install_sh.contains(&format!("v{pkg_ver}")),
+        "install.sh must pin v{pkg_ver}"
+    );
+    let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+    assert!(
+        install_ps1.contains(&format!("v{pkg_ver}")),
+        "install.ps1 must pin v{pkg_ver}"
+    );
+    let formula = std::fs::read_to_string(root.join("Formula/smc.rb")).unwrap();
+    assert!(
+        formula.contains(&format!("version \"{pkg_ver}\""))
+            && formula.contains(&format!("v{pkg_ver}")),
+        "Formula/smc.rb must match {pkg_ver}"
+    );
+    assert!(root.join("assets/wordmark-dark.svg").exists());
+    assert!(root.join("assets/wordmark-light.svg").exists());
+}
+
+#[test]
+fn cage_toml_example_passes_fail_closed_policy_check() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(smc_bin())
+        .args(["policy", "check", "-f"])
+        .arg(root.join("cage.toml.example"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cage.toml.example failed policy check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

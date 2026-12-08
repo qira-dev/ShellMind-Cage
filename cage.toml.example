@@ -22,6 +22,9 @@ deny_paths = [
 ]
 max_memory_mb = 4096
 max_pids = 128
+enforce_rlimit_as = false
+scrub_host_secrets = true
+pass_env = []
 
 [network]
 default = "deny"
@@ -44,6 +47,7 @@ redact_responses = true
 # allow_host = "api.openai.com"
 # path_prefix = "/v1/"
 # methods = ["POST", "GET"]
+# phantom_prefix = "sk-"
 bindings = []
 
 [mcp]

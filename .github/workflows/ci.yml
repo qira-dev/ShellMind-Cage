@@ -65,13 +65,13 @@ jobs:
 
       - name: Install Rust stable toolchain
         if: steps.check_cargo.outputs.has_cargo == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry & build artifacts
         if: steps.check_cargo.outputs.has_cargo == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       - name: Check formatting (cargo fmt)
         if: steps.check_cargo.outputs.has_cargo == 'true'
