@@ -11,8 +11,14 @@ use std::process::{Command, Stdio};
 #[test]
 fn mcp_server_confines_workspace_and_audit_file_paths() {
     let ws = std::env::temp_dir().join(format!("smc_v50_mcp_confine_{}", std::process::id()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("smc_v50_mcp_outside_{}", std::process::id()));
     let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&outside_dir);
     fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("outside_receipt.json");
+    fs::write(&outside_file, "{}").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_smc");
     let mut child = Command::new(bin)
@@ -33,7 +39,7 @@ fn mcp_server_confines_workspace_and_audit_file_paths() {
             "method": "tools/call",
             "params": {
                 "name": "cage_snapshots_list",
-                "arguments": { "workspace": "/tmp" }
+                "arguments": { "workspace": outside_dir.to_string_lossy() }
             }
         });
         let req2 = json!({
@@ -42,7 +48,7 @@ fn mcp_server_confines_workspace_and_audit_file_paths() {
             "method": "tools/call",
             "params": {
                 "name": "cage_audit_verify",
-                "arguments": { "file": "/etc/hosts" }
+                "arguments": { "file": outside_file.to_string_lossy() }
             }
         });
         writeln!(stdin, "{req1}").unwrap();
@@ -68,6 +74,7 @@ fn mcp_server_confines_workspace_and_audit_file_paths() {
         .contains("SMC-BLOCKED"));
 
     let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&outside_dir);
 }
 
 #[test]
