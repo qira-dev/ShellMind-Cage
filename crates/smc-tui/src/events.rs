@@ -73,12 +73,29 @@ impl SentinelEventFeed {
     }
 
     fn trim_if_needed(&self) -> Result<()> {
-        let raw = fs::read_to_string(&self.path)?;
-        let lines: Vec<&str> = raw.lines().collect();
-        if lines.len() > MAX_FEED_LINES + 50 {
-            let kept = &lines[lines.len() - MAX_FEED_LINES..];
-            fs::write(&self.path, format!("{}\n", kept.join("\n")))?;
-        }
-        Ok(())
+        let lock_path = self.path.with_extension("jsonl.lock");
+        let Ok(_lock) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        else {
+            // Another writer is currently trimming; skip cleanly without losing events.
+            return Ok(());
+        };
+        let res = (|| -> Result<()> {
+            let raw = fs::read_to_string(&self.path)?;
+            let lines: Vec<&str> = raw.lines().collect();
+            if lines.len() > MAX_FEED_LINES + 50 {
+                let kept = &lines[lines.len() - MAX_FEED_LINES..];
+                let tmp = self
+                    .path
+                    .with_extension(format!("jsonl.tmp.{}", std::process::id()));
+                fs::write(&tmp, format!("{}\n", kept.join("\n")))?;
+                fs::rename(&tmp, &self.path)?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(&lock_path);
+        res
     }
 }

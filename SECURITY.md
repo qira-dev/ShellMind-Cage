@@ -22,8 +22,8 @@ ShellMind Cage (`smc`) is engineered under a **fail-closed, zero-trust** runtime
 
 | Version | Supported |
 | :--- | :---: |
-| `main` / `4.x` | Yes |
-| `3.x` | Security fixes only |
+| `main` / `5.x` | Yes |
+| `4.x` | Security fixes only |
 
 ## Reporting a Vulnerability
 

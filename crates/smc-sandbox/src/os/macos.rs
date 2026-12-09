@@ -4,7 +4,7 @@ use smc_core::{
     SpawnSpec,
 };
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 pub(crate) fn probe_capabilities() -> SandboxCapabilities {
@@ -29,10 +29,36 @@ pub(crate) fn probe_capabilities() -> SandboxCapabilities {
     }
 }
 
+/// Canonicalize `p` (or its longest existing ancestor for non-existent paths so `/var` -> `/private/var`
+/// and `/tmp` -> `/private/tmp` are always resolved on macOS) and escape SBPL string delimiters.
+fn canonicalize_best_effort(p: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for comp in missing.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
 fn escape_sbpl_path(p: &Path) -> String {
-    let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical
+    canonicalize_best_effort(p)
         .to_string_lossy()
+        .replace(['\r', '\n'], "")
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
 }
@@ -69,14 +95,20 @@ pub(crate) fn generate_sbpl_profile(cfg: &SandboxRuntimeConfig) -> String {
         ));
     } else if cfg.deny_network_outbound {
         sbpl.push_str(
-            "(deny network-outbound)\n(allow network-outbound (local ip \"localhost:*\"))\n",
+            "(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:*\"))\n",
         );
     }
     sbpl
 }
 
-fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<Child> {
+fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child, bool)> {
     let use_seatbelt = Path::new("/usr/bin/sandbox-exec").exists();
+    if !use_seatbelt && !cfg.allow_degraded {
+        return Err(SmcError::SandboxViolation(
+            "macOS Seatbelt (/usr/bin/sandbox-exec) is unavailable; pass --allow-degraded to run without filesystem isolation".into(),
+        ));
+    }
+
     let mut cmd = if use_seatbelt {
         let profile = generate_sbpl_profile(cfg);
         let mut c = Command::new("/usr/bin/sandbox-exec");
@@ -107,20 +139,27 @@ fn spawn_child(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<Child> {
         });
     }
 
-    cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         SmcError::Runtime(format!("failed to spawn '{}': {e}", spec.program.display()))
-    })
+    })?;
+    Ok((child, use_seatbelt))
 }
 
 pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedProcess> {
-    let child = spawn_child(cfg, spec)?;
+    let (child, seatbelt_active) = spawn_child(cfg, spec)?;
     let info = CagedChild {
         pid: child.id(),
         session_id: new_session_id(),
-        tier: probe_capabilities().tier,
+        tier: if seatbelt_active {
+            EnforcementTier::OsProfile
+        } else {
+            EnforcementTier::ProxyGuarded
+        },
     };
     Ok(CagedProcess::new(info, child))
 }
+
+pub(crate) fn cleanup_child(_child: &CagedChild) {}
 
 pub(crate) fn kill_tree(child: &CagedChild) -> Result<()> {
     let pgid = i32::try_from(child.pid)

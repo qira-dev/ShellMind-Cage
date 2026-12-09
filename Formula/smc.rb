@@ -1,18 +1,18 @@
 class Smc < Formula
   desc "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox, HTTPS MITM Proxy, MCP Firewall & Time-Travel Runtime"
   homepage "https://github.com/qira-dev/ShellMind-Cage"
-  version "4.0.0"
+  version "5.0.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/qira-dev/ShellMind-Cage/releases/download/v4.0.0/smc-macos-aarch64.tar.gz"
+      url "https://github.com/qira-dev/ShellMind-Cage/releases/download/v5.0.0/smc-macos-aarch64.tar.gz"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/qira-dev/ShellMind-Cage/releases/download/v4.0.0/smc-linux-x86_64.tar.gz"
+      url "https://github.com/qira-dev/ShellMind-Cage/releases/download/v5.0.0/smc-linux-x86_64.tar.gz"
     end
   end
 

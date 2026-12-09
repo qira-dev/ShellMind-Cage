@@ -11,7 +11,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const AUDIT_FORMAT_VERSION: u32 = 1;
+const AUDIT_FORMAT_VERSION: u32 = 2;
+const AUDIT_FORMAT_VERSION_V1: u32 = 1;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,21 +71,38 @@ impl AuditKeyStore {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
         let key_path = dir.join("audit.key");
-        if key_path.exists() {
-            let raw = fs::read_to_string(&key_path)?;
+        let load_existing = |p: &Path| -> Result<SigningKey> {
+            let raw = fs::read_to_string(p)?;
             let bytes = B64
                 .decode(raw.trim())
                 .map_err(|e| SmcError::Runtime(format!("corrupt audit.key: {e}")))?;
             let seed: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| SmcError::Runtime("audit.key must decode to 32 bytes".into()))?;
-            return Ok(SigningKey::from_bytes(&seed));
+            Ok(SigningKey::from_bytes(&seed))
+        };
+        if key_path.exists() {
+            return load_existing(&key_path);
         }
         let sk = SigningKey::generate(&mut OsRng);
         let encoded = B64.encode(sk.to_bytes());
-        fs::write(&key_path, encoded)?;
-        set_mode_0600(&key_path);
-        Ok(sk)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&key_path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(encoded.as_bytes())?;
+                set_mode_0600(&key_path);
+                Ok(sk)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_existing(&key_path),
+            Err(e) => Err(SmcError::Io(e)),
+        }
     }
 
     #[must_use]
@@ -147,7 +165,7 @@ impl MerkleAuditLog {
             .unwrap_or_else(|| GENESIS_HASH.to_string());
         let summary_str = summary.into();
         let entry_hash =
-            compute_entry_hash(seq, timestamp_ms, kind, &summary_str, &detail, &prev_hash);
+            compute_entry_hash_v2(seq, timestamp_ms, kind, &summary_str, &detail, &prev_hash);
 
         let signature_b64 = self
             .signing_key
@@ -164,7 +182,7 @@ impl MerkleAuditLog {
             entry_hash,
             signature_b64,
         });
-        self.receipt.merkle_root = compute_merkle_root(&self.receipt.entries);
+        self.receipt.merkle_root = compute_merkle_root_v2(&self.receipt.entries);
         seq
     }
 
@@ -218,7 +236,7 @@ impl AuditReceipt {
     }
 
     pub fn verify(&self) -> Result<VerifyReport> {
-        if self.version != AUDIT_FORMAT_VERSION {
+        if self.version != AUDIT_FORMAT_VERSION && self.version != AUDIT_FORMAT_VERSION_V1 {
             return Err(SmcError::Runtime(format!(
                 "unsupported audit receipt version {}",
                 self.version
@@ -256,14 +274,25 @@ impl AuditReceipt {
                     entry.seq
                 )));
             }
-            let recomputed = compute_entry_hash(
-                entry.seq,
-                entry.timestamp_ms,
-                entry.kind,
-                &entry.summary,
-                &entry.detail,
-                &entry.prev_hash,
-            );
+            let recomputed = if self.version == AUDIT_FORMAT_VERSION_V1 {
+                compute_entry_hash_v1(
+                    entry.seq,
+                    entry.timestamp_ms,
+                    entry.kind,
+                    &entry.summary,
+                    &entry.detail,
+                    &entry.prev_hash,
+                )
+            } else {
+                compute_entry_hash_v2(
+                    entry.seq,
+                    entry.timestamp_ms,
+                    entry.kind,
+                    &entry.summary,
+                    &entry.detail,
+                    &entry.prev_hash,
+                )
+            };
             if recomputed != entry.entry_hash {
                 return Err(SmcError::Runtime(format!(
                     "audit entry tampered at seq {}: BLAKE3 hash mismatch",
@@ -300,7 +329,11 @@ impl AuditReceipt {
             expected_prev = entry.entry_hash.clone();
         }
 
-        let recomputed_root = compute_merkle_root(&self.entries);
+        let recomputed_root = if self.version == AUDIT_FORMAT_VERSION_V1 {
+            compute_merkle_root_v1(&self.entries)
+        } else {
+            compute_merkle_root_v2(&self.entries)
+        };
         if recomputed_root != self.merkle_root {
             return Err(SmcError::Runtime(format!(
                 "Merkle root mismatch: expected {}, got {}",
@@ -386,7 +419,7 @@ impl AuditReceipt {
     }
 }
 
-fn compute_entry_hash(
+fn compute_entry_hash_v1(
     seq: u64,
     timestamp_ms: u128,
     kind: AuditEventKind,
@@ -407,7 +440,34 @@ fn compute_entry_hash(
     hasher.finalize().to_hex().to_string()
 }
 
-fn compute_merkle_root(entries: &[AuditEntry]) -> String {
+/// Version 2 entry hash: length-prefixed domain-separated framing (prevents delimiter ambiguity).
+fn compute_entry_hash_v2(
+    seq: u64,
+    timestamp_ms: u128,
+    kind: AuditEventKind,
+    summary: &str,
+    detail: &Value,
+    prev_hash: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"smc-audit-entry-v2");
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&timestamp_ms.to_le_bytes());
+    let kind_str = format!("{kind:?}");
+    let detail_str = detail.to_string();
+    for field in [
+        kind_str.as_bytes(),
+        summary.as_bytes(),
+        detail_str.as_bytes(),
+        prev_hash.as_bytes(),
+    ] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn compute_merkle_root_v1(entries: &[AuditEntry]) -> String {
     if entries.is_empty() {
         return GENESIS_HASH.to_string();
     }
@@ -425,6 +485,42 @@ fn compute_merkle_root(entries: &[AuditEntry]) -> String {
         layer = next;
     }
     layer.pop().unwrap_or_else(|| GENESIS_HASH.to_string())
+}
+
+/// Version 2 domain-separated Merkle tree (`0x00` leaf prefix, `0x01` internal node prefix;
+/// odd nodes are promoted directly without sibling duplication to prevent second-preimage attacks).
+fn compute_merkle_root_v2(entries: &[AuditEntry]) -> String {
+    if entries.is_empty() {
+        return GENESIS_HASH.to_string();
+    }
+    let mut layer: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|e| {
+            let mut h = blake3::Hasher::new();
+            h.update(&[0x00]);
+            h.update(e.entry_hash.as_bytes());
+            *h.finalize().as_bytes()
+        })
+        .collect();
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        for pair in layer.chunks(2) {
+            if pair.len() == 2 {
+                let mut h = blake3::Hasher::new();
+                h.update(&[0x01]);
+                h.update(&pair[0]);
+                h.update(&pair[1]);
+                next.push(*h.finalize().as_bytes());
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        layer = next;
+    }
+    layer
+        .pop()
+        .map(|b| blake3::Hash::from_bytes(b).to_hex().to_string())
+        .unwrap_or_else(|| GENESIS_HASH.to_string())
 }
 
 #[cfg(unix)]

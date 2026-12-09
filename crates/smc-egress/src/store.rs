@@ -8,9 +8,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use smc_core::{Result, SmcError};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const VAULT_VERSION: u32 = 1;
 
@@ -26,6 +27,14 @@ struct VaultEnvelope {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct VaultPayload {
     secrets: BTreeMap<String, String>,
+}
+
+impl Drop for VaultPayload {
+    fn drop(&mut self) {
+        for v in self.secrets.values_mut() {
+            v.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -55,19 +64,30 @@ impl EncryptedVault {
         let salt = B64
             .decode(&env.salt_b64)
             .map_err(|e| SmcError::Runtime(format!("invalid vault salt: {e}")))?;
+        if salt.len() < 16 {
+            return Err(SmcError::Runtime(
+                "invalid vault salt length (expected >= 16 bytes)".into(),
+            ));
+        }
         let nonce_bytes = B64
             .decode(&env.nonce_b64)
             .map_err(|e| SmcError::Runtime(format!("invalid vault nonce: {e}")))?;
+        let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_| {
+            SmcError::Runtime("invalid vault nonce length (expected 24 bytes)".into())
+        })?;
         let ciphertext = B64
             .decode(&env.ciphertext_b64)
             .map_err(|e| SmcError::Runtime(format!("invalid vault ciphertext: {e}")))?;
 
         let key = derive_key(passphrase, &salt)?;
         let cipher = XChaCha20Poly1305::new(key.as_ref().into());
-        let nonce = XNonce::from_slice(&nonce_bytes);
-        let plaintext = cipher.decrypt(nonce, ciphertext.as_ref()).map_err(|_| {
-            SmcError::Policy("vault decryption failed (wrong passphrase or tampered file)".into())
-        })?;
+        let nonce = XNonce::from(nonce_arr);
+        let plaintext =
+            Zeroizing::new(cipher.decrypt(&nonce, ciphertext.as_ref()).map_err(|_| {
+                SmcError::Policy(
+                    "vault decryption failed (wrong passphrase or tampered file)".into(),
+                )
+            })?);
 
         let payload: VaultPayload = serde_json::from_slice(&plaintext)
             .map_err(|e| SmcError::Runtime(format!("invalid vault payload: {e}")))?;
@@ -84,8 +104,10 @@ impl EncryptedVault {
 
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; 24];
+        let mut tmp_rand = [0u8; 8];
         OsRng.fill_bytes(&mut salt);
         OsRng.fill_bytes(&mut nonce_bytes);
+        OsRng.fill_bytes(&mut tmp_rand);
 
         let key = derive_key(passphrase, &salt)?;
         let cipher = XChaCha20Poly1305::new(key.as_ref().into());
@@ -94,7 +116,7 @@ impl EncryptedVault {
                 .map_err(|e| SmcError::Runtime(format!("vault serialize failed: {e}")))?,
         );
         let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce_bytes), plaintext.as_slice())
+            .encrypt(&XNonce::from(nonce_bytes), plaintext.as_slice())
             .map_err(|_| SmcError::Runtime("vault encryption failed".into()))?;
 
         let env = VaultEnvelope {
@@ -107,14 +129,23 @@ impl EncryptedVault {
         let encoded = serde_json::to_string_pretty(&env)
             .map_err(|e| SmcError::Runtime(format!("vault envelope encode failed: {e}")))?;
 
-        let tmp = path.with_extension(format!("smc-vault.tmp.{}", std::process::id()));
+        let rand_hex = u64::from_le_bytes(tmp_rand);
+        let tmp = path.with_extension(format!(
+            "smc-vault.tmp.{}.{rand_hex:016x}",
+            std::process::id()
+        ));
         {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(encoded.as_bytes())?;
             file.sync_all()?;
         }
-        set_file_permissions_0600(&tmp)?;
         fs::rename(&tmp, path)?;
         set_file_permissions_0600(path)?;
         Ok(())
@@ -130,7 +161,12 @@ impl EncryptedVault {
     }
 
     pub fn remove(&mut self, name: &str) -> bool {
-        self.payload.secrets.remove(name).is_some()
+        if let Some(mut old) = self.payload.secrets.remove(name) {
+            old.zeroize();
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]
@@ -196,6 +232,15 @@ mod tests {
         assert_eq!(loaded.list_names(), vec!["anthropic_prod".to_string()]);
 
         assert!(EncryptedVault::load(&path, "wrong-pass").is_err());
+
+        // Malformed 4-byte nonce must return Err, never panic!
+        let bad_path = dir.join("bad_nonce.smc-vault");
+        fs::write(
+            &bad_path,
+            r#"{"version":1,"kdf":"argon2id","salt_b64":"AAAAAAAAAAAAAAAAAAAAAA==","nonce_b64":"AAAA","ciphertext_b64":"AAAA"}"#,
+        )
+        .unwrap();
+        assert!(EncryptedVault::load(&bad_path, "master-pass-123").is_err());
 
         #[cfg(unix)]
         {

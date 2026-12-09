@@ -6,10 +6,11 @@ use smc_core::{
 use std::collections::HashMap;
 use std::mem;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
@@ -19,21 +20,41 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+type NtResumeProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
 
 fn appcontainer_api_available() -> bool {
     // SAFETY: Probing whether `userenv.dll` exports `DeriveAppContainerSidFromAppContainerName`
-    // (available on Windows 8/10/11+).
+    // and releasing the module refcount with `FreeLibrary`.
     unsafe {
         let module = LoadLibraryA(c"userenv.dll".as_ptr().cast());
         if module.is_null() {
             return false;
         }
-        GetProcAddress(
+        let found = GetProcAddress(
             module,
             c"DeriveAppContainerSidFromAppContainerName".as_ptr().cast(),
         )
-        .is_some()
+        .is_some();
+        let _ = FreeLibrary(module);
+        found
+    }
+}
+
+fn resolve_nt_resume() -> Option<NtResumeProcessFn> {
+    // SAFETY: `ntdll.dll` is always loaded in every Win32 process.
+    unsafe {
+        let hmod = GetModuleHandleA(c"ntdll.dll".as_ptr().cast::<u8>());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"NtResumeProcess".as_ptr().cast::<u8>())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtResumeProcessFn,
+        >(proc))
     }
 }
 
@@ -53,7 +74,7 @@ pub(crate) fn probe_capabilities() -> SandboxCapabilities {
         syscall_filtering: false,
         process_group_kill: true,
         notes: vec![format!(
-            "Windows Job Object (KILL_ON_JOB_CLOSE + UI/Clipboard isolation + memory/PID caps; AppContainer API={appcontainer})"
+            "Windows Job Object (KILL_ON_JOB_CLOSE + UI/Clipboard isolation + memory/PID caps; FS AppContainer not yet enforced, OS API present={appcontainer})"
         )],
     }
 }
@@ -118,6 +139,7 @@ fn create_configured_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result
 
 fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child, HANDLE)> {
     let job = create_configured_job(cfg, spec)?;
+    let nt_resume = resolve_nt_resume();
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
@@ -128,8 +150,13 @@ fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    // Spawn suspended when NtResumeProcess is available so AssignProcessToJobObject
+    // executes before the child runs a single instruction (closes post-spawn escape race).
+    if nt_resume.is_some() {
+        cmd.creation_flags(CREATE_SUSPENDED);
+    }
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         // SAFETY: Closing job handle if child spawn fails.
         unsafe { CloseHandle(job) };
         SmcError::Runtime(format!("failed to spawn '{}': {e}", spec.program.display()))
@@ -138,9 +165,20 @@ fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child
     let proc_handle = child.as_raw_handle() as HANDLE;
     // SAFETY: Both `job` and `proc_handle` are valid OS handles owned by this process.
     let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
+
+    if let Some(resume_fn) = nt_resume {
+        // SAFETY: Resumes the child process created with `CREATE_SUSPENDED`.
+        let status = unsafe { resume_fn(proc_handle) };
+        if status != 0 {
+            let _ = child.kill();
+            unsafe { CloseHandle(job) };
+            return Err(SmcError::Runtime(format!(
+                "NtResumeProcess failed with NTSTATUS 0x{status:08x}"
+            )));
+        }
+    }
+
     if assigned == 0 {
-        // Best-effort: some CI runners already nest inside a non-breakaway Job Object.
-        // We still keep the child handle cleanly without leaking the Job handle.
         // SAFETY: Closing unused job handle.
         unsafe { CloseHandle(job) };
         return Ok((child, ptr::null_mut()));
@@ -152,7 +190,8 @@ fn spawn_with_job(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<(Child
 pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Result<CagedProcess> {
     let (child, job) = spawn_with_job(cfg, spec)?;
     let pid = child.id();
-    if !job.is_null() {
+    let job_attached = !job.is_null();
+    if job_attached {
         if let Ok(mut reg) = job_registry().lock() {
             reg.insert(pid, job as isize);
         }
@@ -160,9 +199,29 @@ pub(crate) fn spawn_process(cfg: &SandboxRuntimeConfig, spec: &SpawnSpec) -> Res
     let info = CagedChild {
         pid,
         session_id: new_session_id(),
-        tier: EnforcementTier::OsProfile,
+        tier: if job_attached {
+            EnforcementTier::OsProfile
+        } else {
+            EnforcementTier::ProxyGuarded
+        },
     };
     Ok(CagedProcess::new(info, child))
+}
+
+/// Release the Job Object handle cleanly on normal process exit (prevents kernel handle leaks
+/// and stale-PID reuse collisions).
+pub(crate) fn cleanup_child(child: &CagedChild) {
+    let job_opt = job_registry()
+        .lock()
+        .ok()
+        .and_then(|mut reg| reg.remove(&child.pid));
+    if let Some(raw_job) = job_opt {
+        let job = raw_job as HANDLE;
+        // SAFETY: `job` is a valid Job Object handle stored by `spawn_process`.
+        unsafe {
+            CloseHandle(job);
+        }
+    }
 }
 
 pub(crate) fn kill_tree(child: &CagedChild) -> Result<()> {
@@ -173,7 +232,7 @@ pub(crate) fn kill_tree(child: &CagedChild) -> Result<()> {
 
     if let Some(raw_job) = job_opt {
         let job = raw_job as HANDLE;
-        // SAFETY: `job` is a valid Job Object handle stored by `spawn_caged`.
+        // SAFETY: `job` is a valid Job Object handle stored by `spawn_process`.
         unsafe {
             let _ = TerminateJobObject(job, 13);
             CloseHandle(job);

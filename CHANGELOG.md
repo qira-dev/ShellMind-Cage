@@ -1,5 +1,30 @@
 # Changelog
 
+## v5.0.0 — 2026-12-09
+
+Comprehensive 14-domain forensic security, concurrency, cryptography, and cross-platform OS sandbox hardening release (`34/34` audit findings resolved with dedicated regression tests).
+
+### Security & Runtime Hardening
+- **OS Sandboxes (`smc-sandbox`):**
+  - **Linux:** Pre-built Landlock ruleset FD in parent before `fork()` so `pre_exec` executes strictly async-signal-safe syscalls (`setpgid`, `setrlimit`, `prctl`, `SYS_landlock_restrict_self`); fail-closed on Landlock failure unless `--allow-degraded`; CA cert-only read (`ca-cert.pem`, never `ca-key.pem`); warning when `deny_paths` are nested inside writable `workspace`.
+  - **macOS:** Fail-closed when `/usr/bin/sandbox-exec` is unavailable (unless `--allow-degraded`), fixed Seatbelt localhost outbound rule `(remote ip "localhost:*")`, and added best-effort canonicalization + newline sanitization for non-existent paths under `/var` or `/tmp`.
+  - **Windows:** Eliminated `LoadLibraryA` handle leak (`FreeLibrary`), eliminated process-creation TOCTOU via `CREATE_SUSPENDED` → `AssignProcessToJobObject` → `NtResumeProcess`, and closed Job Object handles cleanly on normal child exit (`cleanup_child`).
+- **Egress MITM Proxy, Vault & Redactor (`smc-egress`):**
+  - Hardened RFC 9112 HTTP framing: rejects conflicting `Content-Length` + `Transfer-Encoding` and duplicate mismatched `Content-Length`, decodes client `Transfer-Encoding: chunked` requests safely, isolates pipelined keep-alive requests via leftover buffering, handles `HEAD`/`1xx`/`204`/`304` bodyless responses, and processes request bodies as raw binary `Vec<u8>`.
+  - Expanded IPv6 SSRF blocking to cover NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), IPv4-compatible (`::a.b.c.d`), and IPv4-translated (`::ffff:0:0:0/96`), plus bracketed IPv6 `split_host_port`.
+  - Expanded sliding-window overlap to `3×` max secret length with checked `ChunkedReader` bounds; added 3-offset shifted-Base64 + hex + percent-encoded secret & canary detection; implemented `Drop` + `Zeroize` on `VaultPayload` and `LeakRedactor`; validated 24-byte nonce & `>=16`-byte salt on vault load; preserved exact on-disk CA cert DER on reload and created `ca-key.pem` atomically with `0o600`.
+- **MCP Server, MCP Firewall & Lifecycle Hooks (`src/mcp_server.rs`, `smc-mcp-guard`, `src/hooks.rs`):**
+  - Strictly confined `workspace` and `cage_audit_verify` `file` paths inside the MCP server root / SMC config directory.
+  - Added full JSON-RPC 2.0 batch-array inspection and notification error suppression in `McpFirewall`, per-server namespaced atomic `.smc-mcp.lock` writes, and JSON object-key Unicode steganography sanitization.
+  - Hardened `smc hook pre-tool` to inspect `notebook_path` and `MultiEdit` `edits[*]`, anchor `cwd`, and normalize shell whitespace before destructive-command checks.
+- **Governor, Canary, Time-Travel, Freeze, Audit & TUI (`smc-governor`, `smc-canary`, `smc-timetravel`, `smc-freeze`, `smc-audit`, `smc-tui`):**
+  - Enforced sliding 60s token-rate caps + `record_action` loop detection in live `EgressProxy`, and added stateful `SseUsageAccumulator` across split Anthropic/OpenAI/Gemini SSE chunks (both chunked and non-chunked).
+  - Protected canary creation against dangling symlinks (`symlink_metadata` + `create_new(true)`) and scoped `.git/info/exclude` blocks per session.
+  - Validated `SnapshotId` against path traversal, added monotonic snapshot IDs, pre-verified all blobs before mutating workspace in `rewind()`, and preserved `.gitignore`d empty directories.
+  - Upgraded `AuditReceipt` to format `v2` (length-prefixed entry hashing + domain-separated `0x00`/`0x01` Merkle tree with `v1` verify compatibility) and atomic `0o600` `audit.key` creation.
+  - Added `active_conns` + `256`-connection cap in `WakeProxy`, rejected protected/self PIDs in `smc-freeze`, implemented real macOS `ps` state check in `is_frozen`, removed active-lock deletion fallback in `SessionRegistry`, made `KillSwitch` single-lock atomic (`update_locked`) with cross-OS `sysinfo` start-time guards, and added atomic locked trimming in `SentinelEventFeed`.
+- **Supply-Chain CI & Packaging:** SHA-pinned `actions/checkout`, `actions/upload-artifact`, and `actions/download-artifact` in `.github/workflows/{ci,release}.yml`, added dual `shellmind-cage` `[[bin]]` alias in `Cargo.toml`, and aligned `smc doctor` capability reporting.
+
 ## v4.0.0 — 2026-12-08
 
 Full repository-wide consistency audit, zero-finding supply-chain CI hardening, and unified `v4.0.0` release across all manifests, installers, Homebrew formula, docs, and tests.

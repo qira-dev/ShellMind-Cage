@@ -91,12 +91,24 @@ impl SessionGovernor {
         self.total_cost_usd
     }
 
-    /// Pre-flight check before forwarding an outbound LLM API request.
-    pub fn check_budget_ok(&self) -> Result<()> {
-        if self.total_cost_usd > self.config.max_session_usd {
+    /// Pre-flight check before forwarding an outbound LLM API request:
+    /// enforces both `max_session_usd` AND sliding 60-second `max_tokens_per_min`.
+    pub fn check_budget_ok(&mut self) -> Result<()> {
+        if !self.config.max_session_usd.is_finite()
+            || self.total_cost_usd > self.config.max_session_usd
+        {
             return Err(SmcError::GovernorTripped(format!(
                 "session budget exceeded: ${:.4} > max_session_usd ${:.2}",
                 self.total_cost_usd, self.config.max_session_usd
+            )));
+        }
+        let now = Instant::now();
+        self.prune_window(now);
+        let tokens_last_minute: u64 = self.window.iter().map(|(_, t)| *t).sum();
+        if tokens_last_minute > self.config.max_tokens_per_min {
+            return Err(SmcError::GovernorTripped(format!(
+                "token rate limit exceeded: {tokens_last_minute} > max_tokens_per_min {}",
+                self.config.max_tokens_per_min
             )));
         }
         Ok(())
@@ -120,7 +132,9 @@ impl SessionGovernor {
 
         let tokens_last_minute: u64 = self.window.iter().map(|(_, t)| *t).sum();
 
-        if self.total_cost_usd > self.config.max_session_usd {
+        if !self.config.max_session_usd.is_finite()
+            || self.total_cost_usd > self.config.max_session_usd
+        {
             return Err(SmcError::GovernorTripped(format!(
                 "session budget exceeded: ${:.4} > max_session_usd ${:.2}",
                 self.total_cost_usd, self.config.max_session_usd
@@ -182,35 +196,76 @@ impl SessionGovernor {
     }
 }
 
-/// Extract `(model, input_tokens, output_tokens)` from Anthropic, OpenAI, or Gemini JSON/SSE payloads.
-#[must_use]
-pub fn extract_usage_from_payload(bytes: &[u8]) -> Option<(String, u64, u64)> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut model = String::from("unknown");
-    let mut input_tokens = 0u64;
-    let mut output_tokens = 0u64;
+/// Stateful per-response accumulator that handles split TCP/SSE lines and preserves
+/// the `model` name across multi-event Anthropic (`message_start` -> `message_delta`),
+/// OpenAI, and Gemini streaming responses.
+#[derive(Debug, Default)]
+pub struct SseUsageAccumulator {
+    line_buf: Vec<u8>,
+    model: Option<String>,
+    max_input_tokens: u64,
+    max_output_tokens: u64,
+}
 
-    // Scan either a single JSON document or SSE `data: {...}` lines
-    for raw_line in text.lines() {
+impl SseUsageAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_chunk(&mut self, bytes: &[u8]) {
+        // Bound line buffer to 512 KiB to avoid unbounded memory on huge non-SSE streams
+        if self.line_buf.len() + bytes.len() > 512 * 1024 {
+            self.line_buf.clear();
+            return;
+        }
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(nl) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let line = self.line_buf.drain(..=nl).collect::<Vec<u8>>();
+            if let Ok(s) = std::str::from_utf8(&line) {
+                self.inspect_line(s);
+            }
+        }
+    }
+
+    /// Flush any remaining buffered line and return `(model, input_tokens, output_tokens)` if usage was observed.
+    pub fn finish(&mut self) -> Option<(String, u64, u64)> {
+        if !self.line_buf.is_empty() {
+            let rem = std::mem::take(&mut self.line_buf);
+            if let Ok(s) = std::str::from_utf8(&rem) {
+                self.inspect_line(s);
+            }
+        }
+        if self.max_input_tokens > 0 || self.max_output_tokens > 0 {
+            Some((
+                self.model.clone().unwrap_or_else(|| "unknown".to_string()),
+                self.max_input_tokens,
+                self.max_output_tokens,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn inspect_line(&mut self, raw_line: &str) {
         let candidate = raw_line
             .trim()
             .strip_prefix("data:")
             .map(str::trim)
             .unwrap_or_else(|| raw_line.trim());
         if !candidate.starts_with('{') {
-            continue;
+            return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) else {
-            continue;
+            return;
         };
         if let Some(m) = v
             .get("model")
             .or_else(|| v.get("message").and_then(|msg| msg.get("model")))
             .and_then(|x| x.as_str())
         {
-            model = m.to_string();
+            self.model = Some(m.to_string());
         }
-        // Anthropic / OpenAI usage object
         let usage_obj = v
             .get("usage")
             .or_else(|| v.get("message").and_then(|msg| msg.get("usage")));
@@ -220,32 +275,33 @@ pub fn extract_usage_from_payload(bytes: &[u8]) -> Option<(String, u64, u64)> {
                 .or_else(|| u.get("prompt_tokens"))
                 .and_then(|x| x.as_u64())
             {
-                input_tokens = input_tokens.max(i);
+                self.max_input_tokens = self.max_input_tokens.max(i);
             }
             if let Some(o) = u
                 .get("output_tokens")
                 .or_else(|| u.get("completion_tokens"))
                 .and_then(|x| x.as_u64())
             {
-                output_tokens = output_tokens.max(o);
+                self.max_output_tokens = self.max_output_tokens.max(o);
             }
         }
-        // Google Gemini usageMetadata
         if let Some(gm) = v.get("usageMetadata") {
             if let Some(i) = gm.get("promptTokenCount").and_then(|x| x.as_u64()) {
-                input_tokens = input_tokens.max(i);
+                self.max_input_tokens = self.max_input_tokens.max(i);
             }
             if let Some(o) = gm.get("candidatesTokenCount").and_then(|x| x.as_u64()) {
-                output_tokens = output_tokens.max(o);
+                self.max_output_tokens = self.max_output_tokens.max(o);
             }
         }
     }
+}
 
-    if input_tokens > 0 || output_tokens > 0 {
-        Some((model, input_tokens, output_tokens))
-    } else {
-        None
-    }
+/// Extract `(model, input_tokens, output_tokens)` from Anthropic, OpenAI, or Gemini JSON/SSE payloads.
+#[must_use]
+pub fn extract_usage_from_payload(bytes: &[u8]) -> Option<(String, u64, u64)> {
+    let mut acc = SseUsageAccumulator::new();
+    acc.push_chunk(bytes);
+    acc.finish()
 }
 
 #[cfg(test)]
@@ -273,11 +329,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.exit_code(), 12);
 
+        // Rate cap check in pre-flight check_budget_ok()
+        let mut gov_rate = SessionGovernor::new(GovernorConfig {
+            max_session_usd: 100.0,
+            max_tokens_per_min: 1_000,
+            max_identical_repeats: 5,
+        });
+        assert!(gov_rate.record_llm_usage("gemini-2.5", 1_500, 0).is_err());
+        assert!(gov_rate.check_budget_ok().is_err());
+
         // Loop breaker
         let mut gov2 = SessionGovernor::new(cfg);
         assert_eq!(gov2.record_action("tool:run_tests").unwrap(), 1);
         assert_eq!(gov2.record_action("tool:run_tests").unwrap(), 2);
         let loop_err = gov2.record_action("tool:run_tests").unwrap_err();
         assert_eq!(loop_err.exit_code(), 12);
+    }
+
+    #[test]
+    fn sse_accumulator_preserves_anthropic_model_across_split_chunks() {
+        let mut acc = SseUsageAccumulator::new();
+        acc.push_chunk(b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-4\",\"usage\":{\"input_tok");
+        acc.push_chunk(b"ens\":5000}}}\n\n");
+        acc.push_chunk(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1000}}\n\n",
+        );
+        let (model, in_tok, out_tok) = acc.finish().expect("usage extracted");
+        assert_eq!(model, "claude-opus-4");
+        assert_eq!(in_tok, 5000);
+        assert_eq!(out_tok, 1000);
     }
 }

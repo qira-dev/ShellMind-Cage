@@ -18,12 +18,18 @@ pub struct RugPullAlert {
 #[derive(Debug, Default, Clone)]
 pub struct ToolSchemaPinner {
     pinned: BTreeMap<String, String>,
+    namespace: Option<String>,
 }
 
 impl ToolSchemaPinner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_namespace(&mut self, ns: impl Into<String>) {
+        let s = ns.into();
+        self.namespace = if s.is_empty() { None } else { Some(s) };
     }
 
     /// Load persistent BLAKE3 schema pins from `.smc-mcp.lock` if present.
@@ -33,25 +39,44 @@ impl ToolSchemaPinner {
             return Self::new();
         };
         let pinned: BTreeMap<String, String> = serde_json::from_str(&raw).unwrap_or_default();
-        Self { pinned }
+        Self {
+            pinned,
+            namespace: None,
+        }
     }
 
-    /// Persist all pinned BLAKE3 schema hashes to `.smc-mcp.lock`.
+    /// Atomically merge and persist all pinned BLAKE3 schema hashes to `.smc-mcp.lock`.
     pub fn save_lockfile(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let encoded = serde_json::to_string_pretty(&self.pinned)
+        let mut merged: BTreeMap<String, String> = fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for (k, v) in &self.pinned {
+            merged.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let encoded = serde_json::to_string_pretty(&merged)
             .map_err(|e| SmcError::Runtime(format!("lockfile encode failed: {e}")))?;
-        fs::write(path, encoded)?;
+        let tmp = path.with_extension(format!("lock.tmp.{}", std::process::id()));
+        fs::write(&tmp, encoded)?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
 
     #[must_use]
     pub fn pinned_count(&self) -> usize {
         self.pinned.len()
+    }
+
+    fn key_for(&self, tool_name: &str) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{ns}::{tool_name}"),
+            None => tool_name.to_string(),
+        }
     }
 
     /// Verify every tool in a `tools/list` JSON-RPC `result` object.
@@ -63,10 +88,11 @@ impl ToolSchemaPinner {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
+            let key = self.key_for(name);
             let digest = hash_tool_definition(tool);
-            match self.pinned.get(name) {
+            match self.pinned.get(&key) {
                 None => {
-                    self.pinned.insert(name.to_string(), digest);
+                    self.pinned.insert(key, digest);
                 }
                 Some(expected) if expected != &digest => {
                     alerts.push(RugPullAlert {

@@ -1,6 +1,6 @@
 # ShellMind Cage (`smc`) — Master Phased Engineering Roadmap
 
-**Current Release:** `v4.0.0` (`https://github.com/qira-dev/ShellMind-Cage/releases/tag/v4.0.0`) — ALL Phases 0–19 complete, `54/54` tests passing, `0` `smg` findings across entire repo, 4/4 CI green (`ubuntu-latest`, `macos-latest`, `windows-latest`, `Repo & Spec Hygiene`).  
+**Current Release:** `v5.0.0` (`https://github.com/qira-dev/ShellMind-Cage/releases/tag/v5.0.0`) — ALL Phases 0–19 + 14-domain forensic security hardening (`34/34` audit findings resolved) complete, `0` clippy warnings, `0` `smg` findings across entire repo, 4/4 CI green (`ubuntu-latest`, `macos-latest`, `windows-latest`, `Repo & Spec Hygiene`).  
 **Execution Playbook:** Every phase below maps 1-to-1 to exact file-level specs, data structures, edge cases, and acceptance tests in **[`PLANNING.md`](PLANNING.md)**.  
 **Mandatory CI Gate (Every Phase):** `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --all-targets` + `smg scan . --deep-audit` (`0` findings in `src/` & `crates/`) + 3-OS GitHub Actions CI green.
 

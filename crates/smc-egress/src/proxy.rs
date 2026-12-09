@@ -1,9 +1,8 @@
-use crate::{LeakRedactor, LocalMitmCa, PhantomRegistry, SwapOutcome};
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
-use base64::Engine;
+use crate::redactor::expand_secret_variants;
+use crate::{LeakRedactor, LocalMitmCa, PhantomRegistry, SwapOutcomeBytes};
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use smc_core::{Result, SmcError};
-use smc_governor::{extract_usage_from_payload, SessionGovernor};
+use smc_governor::{extract_usage_from_payload, SessionGovernor, SseUsageAccumulator};
 use smc_policy::CagePolicy;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -14,7 +13,10 @@ use std::time::Duration;
 
 const MAX_CONCURRENT_CONNS: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_RESPONSE: usize = 16 * 1024 * 1024;
+const MAX_CHUNK_LINE: usize = 4096;
+const MAX_SINGLE_CHUNK: usize = 16 * 1024 * 1024;
 
 pub type TripwireCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -156,7 +158,9 @@ impl EgressProxy {
     }
 }
 
-/// Comprehensive IPv4 + IPv6 private/special-range check (including IPv4-mapped IPv6 `::ffff:127.0.0.1`).
+/// Comprehensive IPv4 + IPv6 private/special-range check including IPv4-mapped (`::ffff:`),
+/// IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`),
+/// Teredo (`2001:0000::/32`), and IPv4-translated (`::ffff:0:0:0/96`).
 #[must_use]
 pub fn is_private_or_special_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
@@ -168,7 +172,7 @@ pub fn is_private_or_special_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if allow_loopback && v6.is_loopback() {
                 return false;
             }
-            is_private_or_special_v6(v6)
+            is_private_or_special_v6(v6, allow_loopback)
         }
     }
 }
@@ -180,6 +184,8 @@ fn is_private_or_special_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     let o = v4.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64; // 100.64.0.0/10
     let is_this_net = o[0] == 0; // 0.0.0.0/8
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19); // 198.18.0.0/15
+    let is_reserved = o[0] >= 240; // 240.0.0.0/4
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
@@ -189,13 +195,87 @@ fn is_private_or_special_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
         || v4.is_documentation()
         || is_cgnat
         || is_this_net
+        || is_benchmark
+        || is_reserved
 }
 
-fn is_private_or_special_v6(v6: Ipv6Addr) -> bool {
-    let seg0 = v6.segments()[0];
-    let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_unique_local || is_link_local
+fn is_private_or_special_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
+    let seg = v6.segments();
+    let is_unique_local = (seg[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0; // fec0::/10 (deprecated)
+    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+    let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0; // 100::/64
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // 2001:0000::/32
+    let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000; // 2001:2::/48
+
+    // Deprecated IPv4-compatible IPv6 ::a.b.c.d (excluding :: and ::1)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        if !v6.is_unspecified() && !v6.is_loopback() {
+            return is_private_or_special_v4(embedded, allow_loopback);
+        }
+    }
+
+    // RFC 6052 Well-known NAT64 prefix 64:ff9b::/96 -> embedded IPv4 in last 32 bits
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return is_private_or_special_v4(embedded, allow_loopback);
+    }
+
+    // RFC 8215 Local-use NAT64 64:ff9b:1::/48
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return true;
+    }
+
+    // RFC 2765 IPv4-translated ::ffff:0:a.b.c.d
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return is_private_or_special_v4(embedded, allow_loopback);
+    }
+
+    // RFC 3056 6to4 2002::/16 -> embedded IPv4 in segments 1 & 2
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        return is_private_or_special_v4(embedded, allow_loopback);
+    }
+
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_doc
+        || is_discard
+        || is_teredo
+        || is_benchmark
 }
 
 /// Resolve DNS ONCE, validate ALL returned IPs against private/special CIDR ranges,
@@ -206,7 +286,12 @@ fn resolve_and_validate_upstream(
     block_private_ips: bool,
     allow_loopback: bool,
 ) -> std::result::Result<SocketAddr, (u16, String)> {
-    let addrs: Vec<SocketAddr> = format!("{host}:{port}")
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addrs: Vec<SocketAddr> = target
         .to_socket_addrs()
         .map_err(|e| (502, format!("DNS resolve failed for {host}:{port}: {e}")))?
         .collect();
@@ -240,46 +325,47 @@ fn emit_event(cfg: &ProxyConfig, action: &str, host: &str, path: &str, detail: i
     }
 }
 
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+enum RequestReadError {
+    Eof,
+    Http(u16, String),
+    Io(SmcError),
+}
+
 fn handle_client(
     mut client: TcpStream,
     cfg: &ProxyConfig,
     policy: &CagePolicy,
     registry: &PhantomRegistry,
     canary_tripped: &Arc<AtomicBool>,
-    canary_variants: &[String],
+    canary_variants: &[Vec<u8>],
 ) -> Result<()> {
     client.set_nonblocking(false)?;
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     client.set_write_timeout(Some(Duration::from_secs(30)))?;
 
-    let raw_req = read_http_request(&mut client)?;
-    if raw_req.is_empty() {
-        return Ok(());
-    }
-    let req_str = String::from_utf8_lossy(&raw_req);
-    let Some((head, body)) = req_str.split_once("\r\n\r\n") else {
-        write_error(&mut client, 400, "malformed HTTP request")?;
-        return Ok(());
+    let mut leftover = Vec::new();
+    let req = match read_http_request(&mut client, &mut leftover) {
+        Ok(r) => r,
+        Err(RequestReadError::Eof) => return Ok(()),
+        Err(RequestReadError::Http(code, msg)) => {
+            let _ = write_error(&mut client, code, &msg);
+            return Ok(());
+        }
+        Err(RequestReadError::Io(e)) => return Err(e),
     };
 
-    let mut lines = head.lines();
-    let Some(req_line) = lines.next() else {
-        write_error(&mut client, 400, "missing request line")?;
-        return Ok(());
-    };
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 3 {
-        write_error(&mut client, 400, "invalid request line")?;
-        return Ok(());
-    }
-    let method = parts[0];
-    let target = parts[1];
-    let version = parts[2];
-
-    if method.eq_ignore_ascii_case("CONNECT") {
+    if req.method.eq_ignore_ascii_case("CONNECT") {
         return handle_https_connect(
             client,
-            target,
+            &req.target,
             cfg,
             policy,
             registry,
@@ -288,8 +374,7 @@ fn handle_client(
         );
     }
 
-    let headers: Vec<String> = lines.map(ToString::to_string).collect();
-    let (host, port, path) = match parse_target(target, &headers) {
+    let (host, port, path) = match parse_target(&req.target, &req.headers) {
         Ok(v) => v,
         Err(msg) => {
             write_error(&mut client, 400, &msg)?;
@@ -320,19 +405,18 @@ fn handle_client(
 
     let outbound = match prepare_outbound(
         &mut client,
-        method,
+        &req.method,
         &host,
         &path,
-        version,
-        &headers,
-        body,
-        false,
+        &req.version,
+        &req.headers,
+        &req.body,
         cfg,
         registry,
         canary_tripped,
         canary_variants,
     )? {
-        Some(s) => s,
+        Some(b) => b,
         None => return Ok(()),
     };
 
@@ -343,6 +427,7 @@ fn handle_client(
     forward_streaming(
         &mut client,
         &mut upstream,
+        &req.method,
         &outbound,
         &host,
         &path,
@@ -360,7 +445,7 @@ fn handle_https_connect(
     policy: &CagePolicy,
     registry: &PhantomRegistry,
     canary_tripped: &Arc<AtomicBool>,
-    canary_variants: &[String],
+    canary_variants: &[Vec<u8>],
 ) -> Result<()> {
     let (host, port) = match split_host_port(authority, 443) {
         Ok(v) => v,
@@ -410,65 +495,51 @@ fn handle_https_connect(
         .map_err(|e| SmcError::Runtime(format!("TLS server init failed: {e}")))?;
     let mut tls_client = StreamOwned::new(server_conn, client);
 
-    // HTTP/1.1 keep-alive loop inside the CONNECT tunnel
+    let mut leftover = Vec::new();
+
+    // HTTP/1.1 keep-alive loop inside the CONNECT tunnel (pipelining-safe via leftover buffer)
     loop {
-        let raw_req = match read_http_request(&mut tls_client) {
-            Ok(b) if b.is_empty() => break,
-            Ok(b) => b,
-            Err(_) => break,
+        let req = match read_http_request(&mut tls_client, &mut leftover) {
+            Ok(r) => r,
+            Err(RequestReadError::Eof) => break,
+            Err(RequestReadError::Http(code, msg)) => {
+                let _ = write_error(&mut tls_client, code, &msg);
+                break;
+            }
+            Err(RequestReadError::Io(_)) => break,
         };
-        let req_str = String::from_utf8_lossy(&raw_req);
-        let Some((head, body)) = req_str.split_once("\r\n\r\n") else {
-            let _ = write_error(&mut tls_client, 400, "malformed HTTPS request");
-            break;
-        };
-        let mut lines = head.lines();
-        let Some(req_line) = lines.next() else {
-            let _ = write_error(&mut tls_client, 400, "missing HTTPS request line");
-            break;
-        };
-        let parts: Vec<&str> = req_line.split_whitespace().collect();
-        if parts.len() < 3 {
-            let _ = write_error(&mut tls_client, 400, "invalid HTTPS request line");
-            break;
-        }
-        let method = parts[0];
-        let path = parts[1];
-        let version = parts[2];
-        let headers: Vec<String> = lines.map(ToString::to_string).collect();
 
         // Prevent host-header confusion / domain fronting inside CONNECT tunnel
-        if let Some(hdr_host) = extract_header(&headers, "host") {
+        if let Some(hdr_host) = extract_header(&req.headers, "host") {
             let bare_hdr = strip_port_from_host(&hdr_host);
             if !bare_hdr.eq_ignore_ascii_case(&host) {
                 let msg = format!(
                     "SMC-BLOCKED: Host header '{bare_hdr}' does not match CONNECT authority '{host}'"
                 );
-                emit_event(cfg, "blocked_host_mismatch", &host, path, &msg);
+                emit_event(cfg, "blocked_host_mismatch", &host, &req.target, &msg);
                 let _ = write_error(&mut tls_client, 403, &msg);
                 break;
             }
         }
 
-        let client_wants_close = extract_header(&headers, "connection")
+        let client_wants_close = extract_header(&req.headers, "connection")
             .map(|v| v.to_ascii_lowercase().contains("close"))
-            .unwrap_or_else(|| version.eq_ignore_ascii_case("HTTP/1.0"));
+            .unwrap_or_else(|| req.version.eq_ignore_ascii_case("HTTP/1.0"));
 
         let outbound = match prepare_outbound(
             &mut tls_client,
-            method,
+            &req.method,
             &host,
-            path,
-            version,
-            &headers,
-            body,
-            !client_wants_close,
+            &req.target,
+            &req.version,
+            &req.headers,
+            &req.body,
             cfg,
             registry,
             canary_tripped,
             canary_variants,
         )? {
-            Some(s) => s,
+            Some(b) => b,
             None => break,
         };
 
@@ -484,9 +555,10 @@ fn handle_https_connect(
         let keep_open = forward_streaming(
             &mut tls_client,
             &mut tls_upstream,
+            &req.method,
             &outbound,
             &host,
-            path,
+            &req.target,
             cfg,
             policy,
             registry,
@@ -508,19 +580,22 @@ fn prepare_outbound<W: Write>(
     path: &str,
     version: &str,
     headers: &[String],
-    body: &str,
-    _keep_alive: bool,
+    body: &[u8],
     cfg: &ProxyConfig,
     registry: &PhantomRegistry,
     canary_tripped: &Arc<AtomicBool>,
-    canary_variants: &[String],
-) -> Result<Option<String>> {
+    canary_variants: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>> {
     let has_secret_binding = registry.has_binding_for_target(host, path, method);
 
     let mut head_rebuilt = format!("{method} {path} {version}\r\n");
     for h in headers {
         let lower = h.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+        if lower.starts_with("proxy-connection:")
+            || lower.starts_with("connection:")
+            || lower.starts_with("transfer-encoding:")
+            || lower.starts_with("content-length:")
+        {
             continue;
         }
         // Strip compressed encodings on secret-bound routes so upstream never hides echoed secrets inside gzip/br
@@ -533,14 +608,21 @@ fn prepare_outbound<W: Write>(
     if has_secret_binding {
         head_rebuilt.push_str("Accept-Encoding: identity\r\n");
     }
+    if !body.is_empty() {
+        head_rebuilt.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     head_rebuilt.push_str("Connection: close\r\n\r\n");
 
-    let full_raw = format!("{head_rebuilt}{body}");
+    let mut full_raw = head_rebuilt.into_bytes();
+    full_raw.extend_from_slice(body);
 
-    // Live Governor pre-flight budget check (returns HTTP 429 so agent exits cleanly without data loss)
+    // Live Governor pre-flight budget + loop/rate check (returns HTTP 429 so agent exits cleanly)
     if let Some(ref gov_arc) = cfg.governor {
-        if let Ok(gov) = gov_arc.lock() {
-            if let Err(err) = gov.check_budget_ok() {
+        if let Ok(mut gov) = gov_arc.lock() {
+            if let Err(err) = gov.check_budget_ok().and_then(|()| {
+                gov.record_action(&format!("http_egress:{method} {host}{path}"))
+                    .map(|_| ())
+            }) {
                 let detail = err.to_string();
                 emit_event(cfg, "governor_trip", host, path, &detail);
                 let json_body = serde_json::json!({
@@ -554,9 +636,9 @@ fn prepare_outbound<W: Write>(
         }
     }
 
-    // Real-time canary token exfiltration check (raw + Base64 + URL-safe Base64 + percent-encoded)
+    // Real-time canary token exfiltration check (raw + 3-offset Base64 + hex + percent-encoded)
     for variant in canary_variants {
-        if !variant.is_empty() && full_raw.contains(variant.as_str()) {
+        if !variant.is_empty() && bytes_contains(&full_raw, variant) {
             canary_tripped.store(true, Ordering::SeqCst);
             let reason =
                 format!("SMC-CANARY-TRIPPED: canary token exfiltration attempt to '{host}{path}'");
@@ -569,9 +651,9 @@ fn prepare_outbound<W: Write>(
         }
     }
 
-    match registry.swap_for_request(host, path, method, &full_raw) {
-        SwapOutcome::Replaced {
-            text,
+    match registry.swap_for_request_bytes(host, path, method, &full_raw) {
+        SwapOutcomeBytes::Replaced {
+            bytes,
             swapped_count,
         } => {
             if swapped_count > 0 {
@@ -587,13 +669,13 @@ fn prepare_outbound<W: Write>(
             }
             // Recalculate Content-Length if body byte length changed after phantom->real swap
             let fixed = if body.is_empty() {
-                text
+                bytes
             } else {
-                String::from_utf8_lossy(&fix_content_length(text.as_bytes())).into_owned()
+                fix_content_length(&bytes)
             };
             Ok(Some(fixed))
         }
-        SwapOutcome::BlockedExfiltration {
+        SwapOutcomeBytes::BlockedExfiltration {
             secret_name,
             attempted_host,
             ..
@@ -608,20 +690,28 @@ fn prepare_outbound<W: Write>(
     }
 }
 
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Forward request upstream and stream response back to client with sliding-window redaction.
 /// Returns `Ok(true)` if the client connection can safely remain open for HTTP/1.1 keep-alive.
 #[allow(clippy::too_many_arguments)]
 fn forward_streaming<C: Write, U: Read + Write>(
     client: &mut C,
     upstream: &mut U,
-    outbound: &str,
+    method: &str,
+    outbound: &[u8],
     host: &str,
     path: &str,
     cfg: &ProxyConfig,
     policy: &CagePolicy,
     registry: &PhantomRegistry,
 ) -> Result<bool> {
-    upstream.write_all(outbound.as_bytes())?;
+    upstream.write_all(outbound)?;
     upstream.flush()?;
 
     // 1. Read upstream response header block first (capped at MAX_HEADER_BYTES)
@@ -633,7 +723,33 @@ fn forward_streaming<C: Write, U: Read + Write>(
     let head_str = String::from_utf8_lossy(&head_bytes);
     let mut lines = head_str.lines();
     let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK").to_string();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(200);
     let resp_headers: Vec<String> = lines.map(ToString::to_string).collect();
+
+    // RFC 9110/9112: HEAD responses, 1xx, 204 No Content, and 304 Not Modified carry NO body.
+    let no_body_response = method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status_code)
+        || status_code == 204
+        || status_code == 304;
+    if no_body_response {
+        let mut out_head = format!("{status_line}\r\n");
+        for h in &resp_headers {
+            let lower = h.to_ascii_lowercase();
+            if lower.starts_with("connection:") || lower.starts_with("transfer-encoding:") {
+                continue;
+            }
+            out_head.push_str(h);
+            out_head.push_str("\r\n");
+        }
+        out_head.push_str("Connection: keep-alive\r\n\r\n");
+        client.write_all(out_head.as_bytes())?;
+        client.flush()?;
+        return Ok(true);
+    }
 
     let is_chunked = extract_header(&resp_headers, "transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -651,7 +767,8 @@ fn forward_streaming<C: Write, U: Read + Write>(
         Vec::new()
     };
     let redactor = LeakRedactor::from_secrets(secrets);
-    let overlap_window = registry.max_secret_len().max(64);
+    // 3x max secret length covers 3x percent-encoding, 2x hex, and 1.34x Base64 across chunk boundaries
+    let overlap_window = (registry.max_secret_len().saturating_mul(3)).max(96);
 
     // 2. Fixed Content-Length <= 16 MiB and non-SSE: exact bounded body read (preserves keep-alive cleanly)
     if !is_chunked && !is_sse {
@@ -724,6 +841,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
 
     let mut total_hits = 0usize;
     let mut pending = Vec::new();
+    let mut sse_acc = SseUsageAccumulator::new();
 
     if is_chunked {
         let mut decoder = ChunkedReader::new(initial_body);
@@ -733,7 +851,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
             if decoded.is_empty() {
                 break;
             }
-            record_governor_usage(cfg, host, path, &decoded);
+            sse_acc.push_chunk(&decoded);
             pending.extend_from_slice(&decoded);
             flush_sliding_window(
                 client,
@@ -747,6 +865,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
         }
     } else {
         if !initial_body.is_empty() {
+            sse_acc.push_chunk(&initial_body);
             pending.extend_from_slice(&initial_body);
             flush_sliding_window(
                 client,
@@ -763,6 +882,7 @@ fn forward_streaming<C: Write, U: Read + Write>(
             match upstream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    sse_acc.push_chunk(&buf[..n]);
                     pending.extend_from_slice(&buf[..n]);
                     flush_sliding_window(
                         client,
@@ -777,6 +897,10 @@ fn forward_streaming<C: Write, U: Read + Write>(
                 Err(_) => break,
             }
         }
+    }
+
+    if let Some((model, in_tok, out_tok)) = sse_acc.finish() {
+        record_governor_tokens(cfg, host, path, &model, in_tok, out_tok);
     }
 
     // Flush final tail bytes
@@ -861,7 +985,7 @@ fn write_http_chunk<W: Write>(w: &mut W, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Minimal incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder.
+/// Hardened incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder with overflow & size bounds.
 struct ChunkedReader {
     buf: Vec<u8>,
     done: bool,
@@ -875,36 +999,100 @@ impl ChunkedReader {
         }
     }
 
+    fn into_leftover(self) -> Vec<u8> {
+        self.buf
+    }
+
     fn next_data<R: Read>(&mut self, reader: &mut R, tmp: &mut [u8]) -> Result<Vec<u8>> {
         if self.done {
             return Ok(Vec::new());
         }
         loop {
             if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                if pos > MAX_CHUNK_LINE {
+                    return Err(SmcError::Runtime(
+                        "HTTP chunk size line exceeded limit".into(),
+                    ));
+                }
                 let size_str = String::from_utf8_lossy(&self.buf[..pos]);
                 let hex = size_str.split(';').next().unwrap_or("").trim();
-                let chunk_len = usize::from_str_radix(hex, 16).unwrap_or(0);
+                if hex.is_empty() {
+                    return Err(SmcError::Runtime("empty HTTP chunk size".into()));
+                }
+                let chunk_len = usize::from_str_radix(hex, 16)
+                    .map_err(|_| SmcError::Runtime(format!("invalid HTTP chunk size '{hex}'")))?;
+                if chunk_len > MAX_SINGLE_CHUNK {
+                    return Err(SmcError::Runtime(format!(
+                        "HTTP chunk size {chunk_len} exceeds max limit {MAX_SINGLE_CHUNK}"
+                    )));
+                }
                 if chunk_len == 0 {
+                    // Consume trailing CRLF after 0\r\n (and any optional trailers up to \r\n\r\n)
+                    let mut tail_needed = pos + 2;
+                    loop {
+                        if self.buf.len() >= tail_needed + 2
+                            && &self.buf[tail_needed..tail_needed + 2] == b"\r\n"
+                        {
+                            self.buf.drain(..tail_needed + 2);
+                            break;
+                        }
+                        if let Some(end_tr) = self.buf[tail_needed..]
+                            .windows(4)
+                            .position(|w| w == b"\r\n\r\n")
+                        {
+                            self.buf.drain(..tail_needed + end_tr + 4);
+                            break;
+                        }
+                        match reader.read(tmp) {
+                            Ok(0) | Err(_) => {
+                                self.buf.clear();
+                                break;
+                            }
+                            Ok(n) => {
+                                self.buf.extend_from_slice(&tmp[..n]);
+                                if self.buf.len() > MAX_HEADER_BYTES {
+                                    return Err(SmcError::Runtime(
+                                        "HTTP chunk trailers exceeded limit".into(),
+                                    ));
+                                }
+                                tail_needed = pos + 2;
+                            }
+                        }
+                    }
                     self.done = true;
                     return Ok(Vec::new());
                 }
-                let needed = pos + 2 + chunk_len + 2;
+                let needed = pos
+                    .checked_add(2)
+                    .and_then(|v| v.checked_add(chunk_len))
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or_else(|| SmcError::Runtime("HTTP chunk length overflow".into()))?;
                 while self.buf.len() < needed {
                     match reader.read(tmp) {
                         Ok(0) => {
                             self.done = true;
-                            return Ok(Vec::new());
+                            return Err(SmcError::Runtime("truncated HTTP chunked body".into()));
                         }
                         Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                        Err(_) => {
+                        Err(e) => {
                             self.done = true;
-                            return Ok(Vec::new());
+                            return Err(SmcError::Io(e));
                         }
                     }
+                }
+                if &self.buf[pos + 2 + chunk_len..needed] != b"\r\n" {
+                    return Err(SmcError::Runtime(
+                        "malformed HTTP chunk terminating CRLF".into(),
+                    ));
                 }
                 let data = self.buf[pos + 2..pos + 2 + chunk_len].to_vec();
                 self.buf.drain(..needed);
                 return Ok(data);
+            }
+            if self.buf.len() > MAX_CHUNK_LINE {
+                return Err(SmcError::Runtime(
+                    "HTTP chunk size line exceeded limit".into(),
+                ));
             }
             match reader.read(tmp) {
                 Ok(0) => {
@@ -921,31 +1109,14 @@ impl ChunkedReader {
     }
 }
 
-fn expand_canary_variants(tokens: &[String]) -> Vec<String> {
+fn expand_canary_variants(tokens: &[String]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for t in tokens {
         if t.is_empty() {
             continue;
         }
-        out.push(t.clone());
-        out.push(B64_STD.encode(t.as_bytes()));
-        out.push(B64_URL.encode(t.as_bytes()));
-        let url_enc = percent_encode_ascii(t);
-        if url_enc != *t {
-            out.push(url_enc);
-        }
-    }
-    out
-}
-
-fn percent_encode_ascii(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "%{b:02X}");
+        for v in expand_secret_variants(t) {
+            out.push(v.into_bytes());
         }
     }
     out
@@ -1002,13 +1173,33 @@ fn split_host_port(
     authority: &str,
     default_port: u16,
 ) -> std::result::Result<(String, u16), String> {
-    if let Some((h, p)) = authority.rsplit_once(':') {
+    let auth = authority.trim();
+    if let Some(rest) = auth.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return Err(format!("unclosed IPv6 bracket in '{authority}'"));
+        };
+        if after.is_empty() {
+            return Ok((ip.to_string(), default_port));
+        }
+        if let Some(port_str) = after.strip_prefix(':') {
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in '{authority}'"))?;
+            return Ok((ip.to_string(), port));
+        }
+        return Err(format!("malformed IPv6 authority '{authority}'"));
+    }
+    // Bare IPv6 address with multiple colons and no brackets
+    if auth.matches(':').count() > 1 {
+        return Ok((auth.to_string(), default_port));
+    }
+    if let Some((h, p)) = auth.rsplit_once(':') {
         let port = p
             .parse::<u16>()
             .map_err(|_| format!("invalid port in '{authority}'"))?;
-        Ok((h.trim_matches(['[', ']']).to_string(), port))
+        Ok((h.to_string(), port))
     } else {
-        Ok((authority.trim_matches(['[', ']']).to_string(), default_port))
+        Ok((auth.to_string(), default_port))
     }
 }
 
@@ -1046,16 +1237,35 @@ fn read_http_headers<R: Read>(stream: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((buf, Vec::new()))
 }
 
-fn read_http_request<R: Read>(stream: &mut R) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+fn read_http_request<R: Read>(
+    stream: &mut R,
+    leftover: &mut Vec<u8>,
+) -> std::result::Result<ParsedHttpRequest, RequestReadError> {
+    let mut buf = std::mem::take(leftover);
     let mut chunk = [0u8; 4096];
-    let mut header_end = None;
-    let mut content_length = 0usize;
 
-    loop {
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
+    // 1. Read until `\r\n\r\n` header terminator (capped at MAX_HEADER_BYTES)
+    let header_pos = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(RequestReadError::Http(
+                431,
+                "HTTP request headers exceeded 64 KiB".into(),
+            ));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(RequestReadError::Eof);
+                }
+                return Err(RequestReadError::Http(
+                    400,
+                    "truncated HTTP request headers".into(),
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1064,34 +1274,133 @@ fn read_http_request<R: Read>(stream: &mut R) -> Result<Vec<u8>> {
                         | std::io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                break;
-            }
-            Err(e) => return Err(SmcError::Io(e)),
-        };
-        buf.extend_from_slice(&chunk[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-                let head = String::from_utf8_lossy(&buf[..pos]);
-                for line in head.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse().unwrap_or(0);
-                        }
-                    }
+                if buf.is_empty() {
+                    return Err(RequestReadError::Eof);
                 }
+                return Err(RequestReadError::Http(
+                    400,
+                    "timed out reading HTTP request headers".into(),
+                ));
             }
+            Err(e) => return Err(RequestReadError::Io(SmcError::Io(e))),
         }
-        if let Some(end) = header_end {
-            if buf.len() >= end + content_length {
-                break;
-            }
-        }
-        if buf.len() > 4 * 1024 * 1024 {
-            break;
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_pos]).into_owned();
+    let mut remainder = buf.split_off(header_pos + 4);
+
+    let mut lines = head_str.lines();
+    let Some(req_line) = lines.next() else {
+        return Err(RequestReadError::Http(400, "missing request line".into()));
+    };
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 3 {
+        return Err(RequestReadError::Http(400, "invalid request line".into()));
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+    let version = parts[2].to_string();
+    let headers: Vec<String> = lines.map(ToString::to_string).collect();
+
+    // 2. Strict RFC 9112 framing validation (anti-request-smuggling)
+    let mut cl_values: Vec<usize> = Vec::new();
+    let mut te_values: Vec<String> = Vec::new();
+    for h in &headers {
+        let Some((k, v)) = h.split_once(':') else {
+            return Err(RequestReadError::Http(
+                400,
+                "malformed HTTP header line".into(),
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                RequestReadError::Http(400, format!("invalid Content-Length '{val}'"))
+            })?;
+            cl_values.push(parsed);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            te_values.push(val.to_ascii_lowercase());
         }
     }
-    Ok(buf)
+
+    if !cl_values.is_empty() && !te_values.is_empty() {
+        return Err(RequestReadError::Http(
+            400,
+            "SMC-BLOCKED: conflicting Content-Length and Transfer-Encoding headers".into(),
+        ));
+    }
+
+    if cl_values.len() > 1 && cl_values.iter().any(|&v| v != cl_values[0]) {
+        return Err(RequestReadError::Http(
+            400,
+            "SMC-BLOCKED: conflicting duplicate Content-Length headers".into(),
+        ));
+    }
+
+    // 3. Read exact body bytes without leaking pipelined next-request bytes
+    let body = if !te_values.is_empty() {
+        if te_values.len() != 1 || te_values[0] != "chunked" {
+            return Err(RequestReadError::Http(
+                400,
+                "SMC-BLOCKED: unsupported or obfuscated Transfer-Encoding".into(),
+            ));
+        }
+        let mut decoder = ChunkedReader::new(remainder);
+        let mut decoded_body = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            let part = decoder
+                .next_data(stream, &mut tmp)
+                .map_err(|e| RequestReadError::Http(400, e.to_string()))?;
+            if part.is_empty() {
+                break;
+            }
+            if decoded_body.len().saturating_add(part.len()) > MAX_REQUEST_BODY {
+                return Err(RequestReadError::Http(
+                    413,
+                    "HTTP chunked request body exceeded 16 MiB".into(),
+                ));
+            }
+            decoded_body.extend_from_slice(&part);
+        }
+        *leftover = decoder.into_leftover();
+        decoded_body
+    } else if let Some(&cl) = cl_values.first() {
+        if cl > MAX_REQUEST_BODY {
+            return Err(RequestReadError::Http(
+                413,
+                format!("HTTP request Content-Length {cl} exceeds 16 MiB"),
+            ));
+        }
+        while remainder.len() < cl {
+            let need = (cl - remainder.len()).min(chunk.len());
+            match stream.read(&mut chunk[..need]) {
+                Ok(0) => {
+                    return Err(RequestReadError::Http(
+                        400,
+                        "truncated HTTP request body".into(),
+                    ));
+                }
+                Ok(n) => remainder.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(RequestReadError::Io(SmcError::Io(e))),
+            }
+        }
+        let trailing = remainder.split_off(cl);
+        *leftover = trailing;
+        remainder
+    } else {
+        *leftover = remainder;
+        Vec::new()
+    };
+
+    Ok(ParsedHttpRequest {
+        method,
+        target,
+        version,
+        headers,
+        body,
+    })
 }
 
 fn fix_content_length(resp: &[u8]) -> Vec<u8> {
@@ -1125,27 +1434,38 @@ fn fix_content_length(resp: &[u8]) -> Vec<u8> {
 }
 
 fn record_governor_usage(cfg: &ProxyConfig, host: &str, path: &str, chunk: &[u8]) {
+    if let Some((model, in_tok, out_tok)) = extract_usage_from_payload(chunk) {
+        record_governor_tokens(cfg, host, path, &model, in_tok, out_tok);
+    }
+}
+
+fn record_governor_tokens(
+    cfg: &ProxyConfig,
+    host: &str,
+    path: &str,
+    model: &str,
+    in_tok: u64,
+    out_tok: u64,
+) {
     let Some(ref gov_arc) = cfg.governor else {
         return;
     };
-    if let Some((model, in_tok, out_tok)) = extract_usage_from_payload(chunk) {
-        if let Ok(mut gov) = gov_arc.lock() {
-            match gov.record_llm_usage(&model, in_tok, out_tok) {
-                Ok(stats) => {
-                    emit_event(
-                        cfg,
-                        "llm_usage",
-                        host,
-                        path,
-                        format!(
-                            "model={model} in={in_tok} out={out_tok} total=${:.4}",
-                            stats.total_cost_usd
-                        ),
-                    );
-                }
-                Err(err) => {
-                    emit_event(cfg, "governor_trip", host, path, err.to_string());
-                }
+    if let Ok(mut gov) = gov_arc.lock() {
+        match gov.record_llm_usage(model, in_tok, out_tok) {
+            Ok(stats) => {
+                emit_event(
+                    cfg,
+                    "llm_usage",
+                    host,
+                    path,
+                    format!(
+                        "model={model} in={in_tok} out={out_tok} total=${:.4}",
+                        stats.total_cost_usd
+                    ),
+                );
+            }
+            Err(err) => {
+                emit_event(cfg, "governor_trip", host, path, err.to_string());
             }
         }
     }
@@ -1155,7 +1475,9 @@ fn write_error<W: Write>(client: &mut W, code: u16, msg: &str) -> Result<()> {
     let reason = match code {
         400 => "Bad Request",
         403 => "Forbidden",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -1173,6 +1495,7 @@ fn write_error<W: Write>(client: &mut W, code: u16, msg: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn ipv4_and_ipv6_ssrf_ranges_are_blocked() {
@@ -1203,6 +1526,71 @@ mod tests {
             "::ffff:169.254.169.254".parse().unwrap(),
             false
         ));
+        // NAT64, 6to4, Teredo, IPv4-compatible
+        assert!(is_private_or_special_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap(),
+            false
+        ));
+        assert!(is_private_or_special_ip(
+            "2002:a9fe:a9fe::1".parse().unwrap(),
+            false
+        ));
+        assert!(is_private_or_special_ip(
+            "2001:0000:4136:e378::1".parse().unwrap(),
+            false
+        ));
+        assert!(is_private_or_special_ip(
+            "::169.254.169.254".parse().unwrap(),
+            false
+        ));
         assert!(!is_private_or_special_ip("1.1.1.1".parse().unwrap(), false));
+    }
+
+    #[test]
+    fn split_host_port_handles_ipv6_brackets() {
+        assert_eq!(
+            split_host_port("[::1]:8443", 443).unwrap(),
+            ("::1".to_string(), 8443)
+        );
+        assert_eq!(
+            split_host_port("[::1]", 443).unwrap(),
+            ("::1".to_string(), 443)
+        );
+        assert_eq!(
+            split_host_port("api.openai.com:443", 80).unwrap(),
+            ("api.openai.com".to_string(), 443)
+        );
+        assert!(split_host_port("[::1", 443).is_err());
+    }
+
+    #[test]
+    fn request_smuggling_cl_te_is_rejected() {
+        let raw = b"POST /v1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut leftover = Vec::new();
+        let res = read_http_request(&mut cursor, &mut leftover);
+        assert!(matches!(res, Err(RequestReadError::Http(400, _))));
+    }
+
+    #[test]
+    fn pipelined_requests_do_not_bleed_into_body() {
+        let raw = b"POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut leftover = Vec::new();
+        let r1 = read_http_request(&mut cursor, &mut leftover).ok().unwrap();
+        assert_eq!(r1.target, "/a");
+        assert_eq!(r1.body, b"abc");
+        let r2 = read_http_request(&mut cursor, &mut leftover).ok().unwrap();
+        assert_eq!(r2.target, "/b");
+        assert!(r2.body.is_empty());
+    }
+
+    #[test]
+    fn chunked_request_body_is_decoded_cleanly() {
+        let raw = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut leftover = Vec::new();
+        let r = read_http_request(&mut cursor, &mut leftover).ok().unwrap();
+        assert_eq!(r.body, b"hello world");
     }
 }

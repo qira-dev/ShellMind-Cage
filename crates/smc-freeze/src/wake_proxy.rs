@@ -1,10 +1,19 @@
 use smc_core::{FreezeBackend, Result};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_WAKE_CONNS: usize = 256;
+
+struct WakeConnGuard(Arc<AtomicUsize>);
+impl Drop for WakeConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WakeProxyConfig {
@@ -70,6 +79,7 @@ impl WakeProxy {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
         let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let bg_backend = Arc::clone(&backend);
         let target_pid = config.target_pid;
 
@@ -77,6 +87,12 @@ impl WakeProxy {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client, _peer)) => {
+                        let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+                        if prev >= MAX_WAKE_CONNS {
+                            active_conns.fetch_sub(1, Ordering::SeqCst);
+                            drop(client);
+                            continue;
+                        }
                         if let Ok(mut ts) = last_activity.lock() {
                             *ts = Instant::now();
                         }
@@ -84,7 +100,9 @@ impl WakeProxy {
                         let target_addr = config.target_addr;
                         let wake_timeout = config.wake_timeout;
                         let act = Arc::clone(&last_activity);
+                        let guard = WakeConnGuard(Arc::clone(&active_conns));
                         thread::spawn(move || {
+                            let _guard = guard;
                             let _ = splice_to_target(client, target_addr, wake_timeout);
                             if let Ok(mut ts) = act.lock() {
                                 *ts = Instant::now();
@@ -92,8 +110,10 @@ impl WakeProxy {
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        // Auto-freeze if idle threshold elapsed
-                        if config.idle_after > Duration::ZERO {
+                        // Auto-freeze ONLY when no active connections are open and idle threshold elapsed
+                        if config.idle_after > Duration::ZERO
+                            && active_conns.load(Ordering::SeqCst) == 0
+                        {
                             let idle_elapsed = last_activity
                                 .lock()
                                 .map(|ts| ts.elapsed())

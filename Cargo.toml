@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -66,6 +66,10 @@ description = "Cross-platform pure-Rust Zero-Trust AI Agent Sandbox, Phantom-Tok
 [[bin]]
 name = "smc"
 path = "src/main.rs"
+
+[[bin]]
+name = "shellmind-cage"
+path = "src/bin/shellmind_cage.rs"
 
 [dependencies]
 clap.workspace = true

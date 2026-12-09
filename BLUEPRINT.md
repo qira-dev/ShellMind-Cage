@@ -1,6 +1,6 @@
 # ShellMind Cage (`smc`) — Master Architectural Blueprint
 
-**Current Shipped Release:** `v4.0.0` (`https://github.com/qira-dev/ShellMind-Cage/releases/tag/v4.0.0`) — all Phases 0–19 implemented, verified (`54/54` tests, `0` clippy warnings, `0` `smg` findings across entire repo), and shipped across Linux, macOS, and Windows.  
+**Current Shipped Release:** `v5.0.0` (`https://github.com/qira-dev/ShellMind-Cage/releases/tag/v5.0.0`) — all Phases 0–19 + full 14-domain forensic audit hardening (`34/34` findings resolved) implemented, verified (`0` clippy warnings, `0` `smg` findings across entire repo), and shipped across Linux, macOS, and Windows.  
 **Audit Grounding:** Hardened against the 136-question `Liquid AI System One (d1.3-ultra)` architectural & red-team audit.  
 **Stack:** 100% Pure Rust (`rustc` stable 1.85+, zero Python, zero Node.js, zero Docker daemon; minimal OS-native C/Win32/Darwin FFI strictly isolated inside `smc-sandbox/src/os/` and `smc-freeze/src/os/`).  
 **Targets:** Cross-Platform Single Static Binary — **Linux** (all distros, rootless), **macOS** (`arm64` & `x86_64`), **Windows** (10/11 `x86_64`).  

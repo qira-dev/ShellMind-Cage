@@ -20,7 +20,8 @@ pub struct ActiveSession {
     pub proc_start_ticks: Option<u64>,
 }
 
-/// Read the OS process start-time ticks for `pid` on Linux (`/proc/<pid>/stat` field 22).
+/// Read the OS process start-time identifier for `pid` (Linux `/proc/<pid>/stat` field 22,
+/// or `sysinfo::Process::start_time()` on macOS/Windows) to prevent killing a reused PID.
 #[must_use]
 pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -33,8 +34,10 @@ pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
-        None
+        let mut sys = System::new();
+        let target = [Pid::from_u32(pid)];
+        sys.refresh_processes(ProcessesToUpdate::Some(&target), true);
+        sys.process(target[0]).map(|p| p.start_time())
     }
 }
 
@@ -96,14 +99,22 @@ impl SessionRegistry {
                 }
             }
         }
-        // Fallback: remove stuck lock and acquire
-        let _ = fs::remove_file(&lock_path);
-        let _ = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path);
-        Ok(LockGuard(lock_path))
+        Err(SmcError::Runtime(format!(
+            "timed out acquiring session registry lock '{}'",
+            lock_path.display()
+        )))
+    }
+
+    /// Execute an atomic read-modify-write update on the session list under a single lock.
+    pub fn update_locked<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Vec<ActiveSession>) -> R,
+    {
+        let _guard = self.lock()?;
+        let mut sessions = self.load_all().unwrap_or_default();
+        let result = f(&mut sessions);
+        self.save_all_unlocked(&sessions)?;
+        Ok(result)
     }
 
     pub fn load_all(&self) -> Result<Vec<ActiveSession>> {

@@ -7,8 +7,8 @@ use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use smc_core::{Result, SmcError};
 use std::collections::HashMap;
-use std::fs;
-use std::io::BufReader;
+use std::fs::{self, OpenOptions};
+use std::io::{BufReader, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ pub struct CaInfo {
 /// and bidirectional secret leak redaction.
 pub struct LocalMitmCa {
     ca_cert_pem: String,
+    ca_cert_der: Vec<u8>,
     ca_cert_path: Option<PathBuf>,
     ca_cert: Certificate,
     ca_key: KeyPair,
@@ -35,7 +36,7 @@ pub struct LocalMitmCa {
 
 impl LocalMitmCa {
     /// Load an existing Root CA from `dir/ca-cert.pem` + `dir/ca-key.pem`,
-    /// or generate a fresh ECDSA P-256 CA with `0700`/`0600` Unix permissions.
+    /// or generate a fresh ECDSA P-256 CA with atomic `0700`/`0600` Unix permissions.
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         set_dir_0700(dir);
@@ -43,22 +44,7 @@ impl LocalMitmCa {
         let key_path = dir.join("ca-key.pem");
 
         if cert_path.exists() && key_path.exists() {
-            let cert_pem = fs::read_to_string(&cert_path)?;
-            let key_pem = fs::read_to_string(&key_path)?;
-            let ca_key = KeyPair::from_pem(&key_pem)
-                .map_err(|e| SmcError::Runtime(format!("invalid CA key PEM: {e}")))?;
-            let params = CertificateParams::from_ca_cert_pem(&cert_pem)
-                .map_err(|e| SmcError::Runtime(format!("invalid CA cert PEM: {e}")))?;
-            let ca_cert = params
-                .self_signed(&ca_key)
-                .map_err(|e| SmcError::Runtime(format!("CA rebuild failed: {e}")))?;
-            return Ok(Self {
-                ca_cert_pem: cert_pem,
-                ca_cert_path: Some(cert_path),
-                ca_cert,
-                ca_key,
-                leaf_cache: Mutex::new(HashMap::new()),
-            });
+            return Self::load_existing(&cert_path, &key_path);
         }
 
         let mut params = CertificateParams::default();
@@ -76,14 +62,58 @@ impl LocalMitmCa {
             .map_err(|e| SmcError::Runtime(format!("CA self-sign failed: {e}")))?;
 
         let cert_pem = ca_cert.pem();
+        let cert_der = ca_cert.der().to_vec();
         let key_pem = ca_key.serialize_pem();
-        fs::write(&cert_path, &cert_pem)?;
-        fs::write(&key_path, &key_pem)?;
-        set_file_0600(&key_path);
+
+        // Write private key atomically with 0600 permissions from creation (zero 0644 window).
+        // If another concurrent process created it first, reload the winner cleanly.
+        match write_secret_file_create_new(&key_path, key_pem.as_bytes()) {
+            Ok(()) => {
+                fs::write(&cert_path, &cert_pem)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if cert_path.exists() {
+                    return Self::load_existing(&cert_path, &key_path);
+                }
+                fs::write(&cert_path, &cert_pem)?;
+            }
+            Err(e) => return Err(SmcError::Io(e)),
+        }
 
         Ok(Self {
             ca_cert_pem: cert_pem,
+            ca_cert_der: cert_der,
             ca_cert_path: Some(cert_path),
+            ca_cert,
+            ca_key,
+            leaf_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn load_existing(cert_path: &Path, key_path: &Path) -> Result<Self> {
+        let cert_pem = fs::read_to_string(cert_path)?;
+        let key_pem = fs::read_to_string(key_path)?;
+        let ca_key = KeyPair::from_pem(&key_pem)
+            .map_err(|e| SmcError::Runtime(format!("invalid CA key PEM: {e}")))?;
+        let params = CertificateParams::from_ca_cert_pem(&cert_pem)
+            .map_err(|e| SmcError::Runtime(format!("invalid CA cert PEM: {e}")))?;
+        let ca_cert = params
+            .self_signed(&ca_key)
+            .map_err(|e| SmcError::Runtime(format!("CA rebuild failed: {e}")))?;
+        // Preserve the EXACT DER bytes of the on-disk ca-cert.pem so TLS chains never
+        // advertise a re-signed CA cert whose serial/timestamps differ from ca-cert.pem!
+        let mut reader = BufReader::new(cert_pem.as_bytes());
+        let ca_cert_der = rustls_pemfile::certs(&mut reader)
+            .next()
+            .transpose()
+            .map_err(|e| SmcError::Runtime(format!("invalid CA cert DER in PEM: {e}")))?
+            .ok_or_else(|| SmcError::Runtime("no certificate found in ca-cert.pem".into()))?
+            .to_vec();
+
+        Ok(Self {
+            ca_cert_pem: cert_pem,
+            ca_cert_der,
+            ca_cert_path: Some(cert_path.to_path_buf()),
             ca_cert,
             ca_key,
             leaf_cache: Mutex::new(HashMap::new()),
@@ -93,6 +123,11 @@ impl LocalMitmCa {
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_cert_pem
+    }
+
+    #[must_use]
+    pub fn ca_cert_der(&self) -> &[u8] {
+        &self.ca_cert_der
     }
 
     #[must_use]
@@ -154,9 +189,10 @@ impl LocalMitmCa {
             .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
             .map_err(|e| SmcError::Runtime(format!("leaf sign failed: {e}")))?;
 
+        // Send only the leaf + exact on-disk CA DER (matches ca-cert.pem byte-for-byte)
         let cert_chain = vec![
             CertificateDer::from(leaf_cert.der().to_vec()),
-            CertificateDer::from(self.ca_cert.der().to_vec()),
+            CertificateDer::from(self.ca_cert_der.clone()),
         ];
 
         let key_pem = leaf_key.serialize_pem();
@@ -233,6 +269,20 @@ impl rustls::server::ResolvesServerCert for SingleCertResolver {
     }
 }
 
+fn write_secret_file_create_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_dir_0700(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -241,12 +291,3 @@ fn set_dir_0700(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_dir_0700(_path: &Path) {}
-
-#[cfg(unix)]
-fn set_file_0600(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_file_0600(_path: &Path) {}

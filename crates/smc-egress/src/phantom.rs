@@ -2,7 +2,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone)]
 pub struct PhantomBinding {
@@ -44,6 +44,19 @@ impl PhantomBinding {
 pub enum SwapOutcome {
     Replaced {
         text: String,
+        swapped_count: usize,
+    },
+    BlockedExfiltration {
+        secret_name: String,
+        attempted_host: String,
+        attempted_path: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwapOutcomeBytes {
+    Replaced {
+        bytes: Vec<u8>,
         swapped_count: usize,
     },
     BlockedExfiltration {
@@ -139,11 +152,11 @@ impl PhantomRegistry {
     }
 
     #[must_use]
-    pub fn all_real_secrets(&self) -> Vec<String> {
+    pub fn all_real_secrets(&self) -> Vec<Zeroizing<String>> {
         let mut out = Vec::new();
         if let Ok(guard) = self.bindings.read() {
             for b in guard.iter() {
-                out.push(b.real_secret.clone());
+                out.push(Zeroizing::new(b.real_secret.clone()));
             }
         }
         out
@@ -157,32 +170,63 @@ impl PhantomRegistry {
         method: &str,
         input: &str,
     ) -> SwapOutcome {
+        match self.swap_for_request_bytes(host, path, method, input.as_bytes()) {
+            SwapOutcomeBytes::Replaced {
+                bytes,
+                swapped_count,
+            } => SwapOutcome::Replaced {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                swapped_count,
+            },
+            SwapOutcomeBytes::BlockedExfiltration {
+                secret_name,
+                attempted_host,
+                attempted_path,
+            } => SwapOutcome::BlockedExfiltration {
+                secret_name,
+                attempted_host,
+                attempted_path,
+            },
+        }
+    }
+
+    /// Binary-safe phantom-token swapper: preserves arbitrary non-UTF-8 request bodies intact.
+    #[must_use]
+    pub fn swap_for_request_bytes(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        input: &[u8],
+    ) -> SwapOutcomeBytes {
         let Ok(guard) = self.bindings.read() else {
-            return SwapOutcome::Replaced {
-                text: input.to_string(),
+            return SwapOutcomeBytes::Replaced {
+                bytes: input.to_vec(),
                 swapped_count: 0,
             };
         };
 
-        let mut out = input.to_string();
+        let mut out = input.to_vec();
         let mut swapped_count = 0usize;
 
         for b in guard.iter() {
-            if out.contains(&b.phantom_token) {
-                if !b.matches_target(host, path, method) {
-                    return SwapOutcome::BlockedExfiltration {
-                        secret_name: b.secret_name.clone(),
-                        attempted_host: host.to_string(),
-                        attempted_path: path.to_string(),
-                    };
-                }
-                out = out.replace(&b.phantom_token, &b.real_secret);
-                swapped_count += 1;
+            let needle = b.phantom_token.as_bytes();
+            if needle.is_empty() || !contains_subslice(&out, needle) {
+                continue;
             }
+            if !b.matches_target(host, path, method) {
+                return SwapOutcomeBytes::BlockedExfiltration {
+                    secret_name: b.secret_name.clone(),
+                    attempted_host: host.to_string(),
+                    attempted_path: path.to_string(),
+                };
+            }
+            out = replace_subslice(&out, needle, b.real_secret.as_bytes());
+            swapped_count += 1;
         }
 
-        SwapOutcome::Replaced {
-            text: out,
+        SwapOutcomeBytes::Replaced {
+            bytes: out,
             swapped_count,
         }
     }
@@ -192,6 +236,31 @@ impl PhantomRegistry {
             guard.clear();
         }
     }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i < haystack.len() {
+        if i + needle.len() <= haystack.len() && &haystack[i..i + needle.len()] == needle {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn mint_phantom_token(prefix: Option<&str>) -> String {
@@ -246,6 +315,21 @@ mod tests {
             &format!("Authorization: Bearer {tok}"),
         );
         assert!(matches!(blocked, SwapOutcome::BlockedExfiltration { .. }));
+
+        // Verify binary payload stays bit-for-bit intact around phantom swap
+        let mut bin = b"Authorization: Bearer ".to_vec();
+        bin.extend_from_slice(tok.as_bytes());
+        bin.extend_from_slice(b"\r\n\r\n\xff\xfe\x00\x89PNG");
+        match reg.swap_for_request_bytes("api.openai.com", "/v1/files", "POST", &bin) {
+            SwapOutcomeBytes::Replaced {
+                bytes,
+                swapped_count,
+            } => {
+                assert_eq!(swapped_count, 1);
+                assert!(bytes.ends_with(b"\r\n\r\n\xff\xfe\x00\x89PNG"));
+            }
+            SwapOutcomeBytes::BlockedExfiltration { .. } => panic!("expected swap"),
+        }
 
         reg.revoke_all();
         assert!(reg.child_env_map().is_empty());

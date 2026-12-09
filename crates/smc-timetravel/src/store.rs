@@ -4,11 +4,46 @@ use smc_core::traits::DeltaKind;
 use smc_core::{FileDelta, Result, RewindReport, SmcError, SmcPaths, SnapshotBackend, SnapshotId};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
+static SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn validate_snapshot_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(SmcError::Policy(format!(
+            "invalid snapshot id '{id}': must contain only [A-Za-z0-9._-] without path traversal"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rel_path(rel: &str) -> Result<()> {
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(SmcError::Policy(format!(
+            "invalid snapshot relative path '{rel}': escapes workspace"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -49,6 +84,7 @@ impl TimeTravelStore {
     }
 
     pub fn load_manifest(&self, id: &SnapshotId) -> Result<SnapshotManifest> {
+        validate_snapshot_id(&id.0)?;
         let path = self.manifests_dir().join(format!("{}.json", id.0));
         let raw = fs::read_to_string(&path)
             .map_err(|e| SmcError::Runtime(format!("snapshot '{}' not found: {e}", id.0)))?;
@@ -138,7 +174,8 @@ impl SnapshotBackend for TimeTravelStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let id = format!("snap-{now_ms}-{:x}", std::process::id());
+        let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("snap-{now_ms}-{:x}-{seq}", std::process::id());
         let mut files = BTreeMap::new();
 
         for rel in walk_workspace_files(workspace) {
@@ -184,6 +221,19 @@ impl SnapshotBackend for TimeTravelStore {
         let started = Instant::now();
         let manifest = self.load_manifest(id)?;
 
+        // 0. Pre-verify ALL manifest relative paths and object blobs exist BEFORE mutating the workspace!
+        for (rel_key, entry) in &manifest.files {
+            validate_rel_path(rel_key)?;
+            validate_snapshot_id(&entry.blake3)?;
+            let obj_path = self.objects_dir().join(&entry.blake3);
+            if !obj_path.is_file() {
+                return Err(SmcError::Runtime(format!(
+                    "aborting rewind: missing blob '{}' for '{}' (workspace left untouched)",
+                    entry.blake3, rel_key
+                )));
+            }
+        }
+
         // Automatic pre-rewind safety backup if workspace currently differs from target
         if !manifest.label.starts_with("pre-rewind:") {
             if let Ok(deltas) = self.diff_against_workspace(workspace, id) {
@@ -197,18 +247,7 @@ impl SnapshotBackend for TimeTravelStore {
         let mut restored_files = 0usize;
         let mut removed_files = 0usize;
 
-        // 1. Remove tracked (non-ignored) files that did not exist in the target snapshot
-        for rel in current_files {
-            let key = normalize_rel(&rel);
-            if !manifest.files.contains_key(&key) {
-                let abs = workspace.join(&rel);
-                if fs::remove_file(&abs).is_ok() {
-                    removed_files += 1;
-                }
-            }
-        }
-
-        // 2. Restore modified or deleted files from the BLAKE3 object store
+        // 1. Restore modified or deleted files from the verified BLAKE3 object store
         for (rel_key, entry) in &manifest.files {
             let abs = workspace.join(rel_key);
             let needs_restore = match fs::read(&abs) {
@@ -228,6 +267,17 @@ impl SnapshotBackend for TimeTravelStore {
                 })?;
                 restore_unix_mode(&abs, entry.unix_mode);
                 restored_files += 1;
+            }
+        }
+
+        // 2. Remove tracked (non-ignored) files that did not exist in the target snapshot
+        for rel in current_files {
+            let key = normalize_rel(&rel);
+            if !manifest.files.contains_key(&key) {
+                let abs = workspace.join(&rel);
+                if fs::remove_file(&abs).is_ok() {
+                    removed_files += 1;
+                }
             }
         }
 
@@ -400,13 +450,23 @@ fn walk_workspace_files(workspace: &Path) -> Vec<PathBuf> {
 }
 
 fn prune_empty_dirs(workspace: &Path) {
+    let gitignore = load_gitignore_matcher(workspace);
     let mut dirs: Vec<PathBuf> = WalkDir::new(workspace)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_dir()
-                || e.file_name().to_str().is_none_or(|n| !is_ignored_dir(n))
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() && e.file_name().to_str().is_some_and(is_ignored_dir) {
+                return false;
+            }
+            if let (Some(ref gi), Ok(rel)) = (&gitignore, e.path().strip_prefix(workspace)) {
+                if gi.is_match(normalize_rel(rel)) {
+                    return false;
+                }
+            }
+            true
         })
         .flatten()
         .filter(|e| e.depth() > 0 && e.file_type().is_dir())

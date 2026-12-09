@@ -6,8 +6,8 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{kill_tree, probe_capabilities, spawn_process};
+pub(crate) use linux::{cleanup_child, kill_tree, probe_capabilities, spawn_process};
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{kill_tree, probe_capabilities, spawn_process};
+pub(crate) use macos::{cleanup_child, kill_tree, probe_capabilities, spawn_process};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{kill_tree, probe_capabilities, spawn_process};
+pub(crate) use windows::{cleanup_child, kill_tree, probe_capabilities, spawn_process};

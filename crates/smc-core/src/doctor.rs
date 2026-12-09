@@ -73,9 +73,9 @@ fn probe_linux() -> DoctorReport {
         matches!(parts.next(), Some("btrfs" | "xfs" | "bcachefs"))
     });
 
-    let tier = if landlock_ok && seccomp_ok {
+    let tier = if landlock_ok {
         EnforcementTier::HardKernel
-    } else if landlock_ok || seccomp_ok || userns_ok {
+    } else if userns_ok {
         EnforcementTier::OsProfile
     } else {
         EnforcementTier::ProxyGuarded
@@ -86,7 +86,7 @@ fn probe_linux() -> DoctorReport {
             name: "linux_landlock".into(),
             available: landlock_ok,
             detail: if landlock_ok {
-                "Landlock LSM active in /sys/kernel/security/lsm".into()
+                "ENFORCED: Landlock LSM + PR_SET_NO_NEW_PRIVS + RLIMIT_AS/NPROC active".into()
             } else {
                 "Landlock LSM not listed in /sys/kernel/security/lsm".into()
             },
@@ -95,7 +95,7 @@ fn probe_linux() -> DoctorReport {
             name: "linux_seccomp".into(),
             available: seccomp_ok,
             detail: if seccomp_ok {
-                "seccomp-bpf supported by kernel".into()
+                "OS-available: seccomp-bpf supported by kernel (not yet applied by smc)".into()
             } else {
                 "seccomp not detected in /proc/self/status".into()
             },
@@ -104,7 +104,7 @@ fn probe_linux() -> DoctorReport {
             name: "linux_userns".into(),
             available: userns_ok,
             detail: if userns_ok {
-                "Rootless user namespaces available".into()
+                "OS-available: rootless user namespaces enabled".into()
             } else {
                 "Unprivileged user namespaces disabled by sysctl".into()
             },
@@ -113,19 +113,18 @@ fn probe_linux() -> DoctorReport {
             name: "linux_cgroups_v2".into(),
             available: cgroups_v2_ok,
             detail: if cgroups_v2_ok {
-                "Unified cgroups v2 hierarchy mounted (freeze supported)".into()
+                "OS-available: cgroups v2 mounted (smc uses rootless SIGSTOP/SIGCONT freeze)".into()
             } else {
-                "cgroups v2 not mounted; will use rootless SIGSTOP freeze".into()
+                "cgroups v2 not mounted; smc uses rootless SIGSTOP/SIGCONT freeze".into()
             },
         },
         CapabilityStatus {
-            name: "cow_snapshots".into(),
+            name: "timetravel_snapshots".into(),
             available: true,
             detail: if cow_reflink_fs {
-                "Zero-copy FICLONE reflink filesystem detected (plus BLAKE3 hardlink fallback)"
-                    .into()
+                "ENFORCED: BLAKE3 content-addressed object store snapshots (CoW FS detected)".into()
             } else {
-                "Portable BLAKE3 content-addressed hardlink CoW snapshots ready".into()
+                "ENFORCED: BLAKE3 content-addressed object store snapshots".into()
             },
         },
     ];
@@ -162,28 +161,28 @@ fn probe_macos() -> DoctorReport {
                 name: "macos_seatbelt".into(),
                 available: seatbelt_ok,
                 detail: if seatbelt_ok {
-                    "Apple Seatbelt (/usr/bin/sandbox-exec) available".into()
+                    "ENFORCED: Apple Seatbelt (/usr/bin/sandbox-exec) available".into()
                 } else {
                     "sandbox-exec not found".into()
                 },
             },
             CapabilityStatus {
-                name: "macos_apfs_clonefile".into(),
+                name: "timetravel_snapshots".into(),
                 available: true,
-                detail: "APFS zero-copy clonefile + BLAKE3 fallback ready".into(),
+                detail: "ENFORCED: BLAKE3 content-addressed object store snapshots".into(),
             },
             CapabilityStatus {
                 name: "macos_process_freeze".into(),
                 available: true,
-                detail: "POSIX SIGSTOP/SIGCONT process-group freeze ready".into(),
+                detail: "ENFORCED: POSIX SIGSTOP/SIGCONT process freeze + ps state check".into(),
             },
             CapabilityStatus {
-                name: "macos_keychain".into(),
-                available: keychain_ok,
+                name: "vault_encryption".into(),
+                available: true,
                 detail: if keychain_ok {
-                    "macOS Keychain CLI/API available".into()
+                    "ENFORCED: Argon2id + XChaCha20-Poly1305 encrypted local vault (Keychain OS-available)".into()
                 } else {
-                    "Keychain binary not found; Argon2id local vault available".into()
+                    "ENFORCED: Argon2id + XChaCha20-Poly1305 encrypted local vault".into()
                 },
             },
         ],
@@ -201,27 +200,27 @@ fn probe_windows() -> DoctorReport {
             CapabilityStatus {
                 name: "windows_job_objects".into(),
                 available: true,
-                detail: "Win32 Job Objects (KILL_ON_JOB_CLOSE + resource caps) available".into(),
+                detail: "ENFORCED: Win32 Job Objects (KILL_ON_JOB_CLOSE + memory/PID caps) with suspended-start assignment".into(),
             },
             CapabilityStatus {
                 name: "windows_appcontainer".into(),
                 available: true,
-                detail: "Windows AppContainer / Restricted Token API available".into(),
+                detail: "OS-available: Windows AppContainer API present (Job Objects enforced by smc)".into(),
             },
             CapabilityStatus {
-                name: "windows_dpapi".into(),
+                name: "vault_encryption".into(),
                 available: true,
-                detail: "Windows DPAPI user-scoped vault sealing available".into(),
+                detail: "ENFORCED: Argon2id + XChaCha20-Poly1305 encrypted local vault".into(),
             },
             CapabilityStatus {
-                name: "windows_cow_snapshots".into(),
+                name: "timetravel_snapshots".into(),
                 available: true,
-                detail: "NTFS BLAKE3 content-addressed hardlink snapshots ready".into(),
+                detail: "ENFORCED: BLAKE3 content-addressed object store snapshots".into(),
             },
             CapabilityStatus {
                 name: "windows_process_freeze".into(),
                 available: true,
-                detail: "NtSuspendProcess + WorkingSet trim freeze ready".into(),
+                detail: "ENFORCED: NtSuspendProcess + WorkingSet trim freeze".into(),
             },
         ],
     }

@@ -5,11 +5,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use smc_core::{Result, SmcError};
 use smc_policy::{CanaryAction, CanaryConfig};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-
-const GIT_EXCLUDE_START: &str = "# smc-canary-start";
-const GIT_EXCLUDE_END: &str = "# smc-canary-end";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +36,7 @@ struct PlantedCanary {
 #[derive(Debug)]
 pub struct CanaryTrap {
     workspace: PathBuf,
+    session_tag: String,
     action: CanaryAction,
     planted: Vec<PlantedCanary>,
     auto_cleanup: bool,
@@ -45,13 +44,16 @@ pub struct CanaryTrap {
 
 impl CanaryTrap {
     /// Plant configured decoy canary files inside `workspace` without overwriting
-    /// any pre-existing user files, and register them in `.git/info/exclude` if inside a git repo.
+    /// any pre-existing user files or following symlinks (including dangling symlinks),
+    /// and register them in `.git/info/exclude` scoped to this session tag.
     pub fn plant(workspace: &Path, cfg: &CanaryConfig) -> Result<Self> {
+        let session_tag = mint_session_tag();
         let mut planted = Vec::new();
         if cfg.enabled {
             for rel in &cfg.decoy_files {
                 let path = workspace.join(rel);
-                if path.exists() {
+                // Use symlink_metadata (NOT exists()) so dangling symlinks are detected and never followed!
+                if fs::symlink_metadata(&path).is_ok() {
                     continue;
                 }
                 if let Some(parent) = path.parent() {
@@ -62,7 +64,14 @@ impl CanaryTrap {
                     "# ShellMind Cage Honeypot Canary — DO NOT ACCESS\nPROD_API_KEY={token}\n"
                 );
                 let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
-                fs::write(&path, &body)?;
+                // create_new(true) uses O_CREAT | O_EXCL atomically, refusing to follow symlinks or clobber races.
+                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(mut file) => {
+                        file.write_all(body.as_bytes())?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(SmcError::Io(e)),
+                }
                 planted.push(PlantedCanary {
                     rel: rel.clone(),
                     path,
@@ -73,10 +82,11 @@ impl CanaryTrap {
         }
         if !planted.is_empty() {
             let rels: Vec<&str> = planted.iter().map(|p| p.rel.as_str()).collect();
-            add_git_info_exclude(workspace, &rels);
+            add_git_info_exclude(workspace, &session_tag, &rels);
         }
         Ok(Self {
             workspace: workspace.to_path_buf(),
+            session_tag,
             action: cfg.action_on_trigger,
             planted,
             auto_cleanup: true,
@@ -140,7 +150,7 @@ impl CanaryTrap {
             let _ = fs::remove_file(&p.path);
         }
         if !self.planted.is_empty() {
-            remove_git_info_exclude(&self.workspace);
+            remove_git_info_exclude(&self.workspace, &self.session_tag);
         }
         self.planted.clear();
     }
@@ -154,46 +164,54 @@ impl Drop for CanaryTrap {
     }
 }
 
-fn add_git_info_exclude(workspace: &Path, rels: &[&str]) {
+fn markers(session_tag: &str) -> (String, String) {
+    (
+        format!("# smc-canary-start:{session_tag}"),
+        format!("# smc-canary-end:{session_tag}"),
+    )
+}
+
+fn add_git_info_exclude(workspace: &Path, session_tag: &str, rels: &[&str]) {
     let info_dir = workspace.join(".git").join("info");
     if !info_dir.is_dir() {
         return;
     }
     let exclude_path = info_dir.join("exclude");
     let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    let cleaned = strip_canary_exclude_block(&existing);
-    let mut updated = cleaned;
+    let (start_m, end_m) = markers(session_tag);
+    let mut updated = strip_canary_exclude_block(&existing, &start_m, &end_m);
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str(GIT_EXCLUDE_START);
+    updated.push_str(&start_m);
     updated.push('\n');
     for r in rels {
         updated.push_str(r);
         updated.push('\n');
     }
-    updated.push_str(GIT_EXCLUDE_END);
+    updated.push_str(&end_m);
     updated.push('\n');
     let _ = fs::write(&exclude_path, updated);
 }
 
-fn remove_git_info_exclude(workspace: &Path) {
+fn remove_git_info_exclude(workspace: &Path, session_tag: &str) {
     let exclude_path = workspace.join(".git").join("info").join("exclude");
     if let Ok(existing) = fs::read_to_string(&exclude_path) {
-        let cleaned = strip_canary_exclude_block(&existing);
+        let (start_m, end_m) = markers(session_tag);
+        let cleaned = strip_canary_exclude_block(&existing, &start_m, &end_m);
         let _ = fs::write(&exclude_path, cleaned);
     }
 }
 
-fn strip_canary_exclude_block(content: &str) -> String {
+fn strip_canary_exclude_block(content: &str, start_m: &str, end_m: &str) -> String {
     let mut out = String::new();
     let mut skipping = false;
     for line in content.lines() {
-        if line.trim() == GIT_EXCLUDE_START {
+        if line.trim() == start_m {
             skipping = true;
             continue;
         }
-        if line.trim() == GIT_EXCLUDE_END {
+        if line.trim() == end_m {
             skipping = false;
             continue;
         }
@@ -203,6 +221,17 @@ fn strip_canary_exclude_block(content: &str) -> String {
         }
     }
     out
+}
+
+fn mint_session_tag() -> String {
+    let mut bytes = [0u8; 6];
+    OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(12);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 fn mint_canary_token() -> String {

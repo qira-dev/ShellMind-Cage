@@ -35,7 +35,17 @@ fn resolve_ntdll_fn(name: &CStr) -> Result<NtSuspendOrResumeFn> {
     }
 }
 
+fn validate_target_pid(pid: u32) -> Result<()> {
+    if pid <= 4 || pid == std::process::id() {
+        return Err(SmcError::Policy(format!(
+            "refusing to suspend/resume protected system or self PID {pid}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn freeze(pid: u32) -> Result<()> {
+    validate_target_pid(pid)?;
     let nt_suspend = resolve_ntdll_fn(c"NtSuspendProcess")?;
     // SAFETY: Opens target process with suspend + quota rights, suspends it, trims working set, and closes handle.
     unsafe {
@@ -59,6 +69,7 @@ pub(crate) fn freeze(pid: u32) -> Result<()> {
 }
 
 pub(crate) fn thaw(pid: u32) -> Result<()> {
+    validate_target_pid(pid)?;
     let nt_resume = resolve_ntdll_fn(c"NtResumeProcess")?;
     // SAFETY: Opens target process with suspend/resume rights, resumes it, and closes handle.
     unsafe {

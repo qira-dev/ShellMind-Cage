@@ -37,7 +37,9 @@ impl CagedProcess {
     }
 
     pub fn wait(&mut self) -> Result<ExitStatus> {
-        self.child.wait().map_err(smc_core::SmcError::Io)
+        let res = self.child.wait().map_err(smc_core::SmcError::Io);
+        os::cleanup_child(&self.info);
+        res
     }
 }
 
@@ -131,6 +133,15 @@ impl NativeSandbox {
     #[must_use]
     pub fn with_proxy_port(mut self, port: u16) -> Self {
         self.config.proxy_port = Some(port);
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra_read(mut self, path: PathBuf) -> Self {
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        if !self.config.allow_read.contains(&canon) {
+            self.config.allow_read.push(canon);
+        }
         self
     }
 

@@ -121,8 +121,15 @@ fn walk_and_sanitize(val: &mut Value, report: &mut SanitizeReport) {
             }
         }
         Value::Object(map) => {
-            for (_k, v) in map.iter_mut() {
-                walk_and_sanitize(v, report);
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let (cleaned_key, key_stripped) = strip_hidden_unicode(&k);
+                report.stripped_stego_chars += key_stripped;
+                report
+                    .injection_flags
+                    .extend(detect_prompt_injection(&cleaned_key));
+                walk_and_sanitize(&mut v, report);
+                map.insert(cleaned_key, v);
             }
         }
         _ => {}

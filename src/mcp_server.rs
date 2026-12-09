@@ -290,14 +290,63 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn resolve_ws(args: &Value, default_ws: &Path) -> PathBuf {
+fn resolve_ws(args: &Value, default_ws: &Path) -> Result<PathBuf> {
+    let base = fs::canonicalize(default_ws).unwrap_or_else(|_| default_ws.to_path_buf());
     match args.get("workspace").and_then(Value::as_str) {
         Some(p) if !p.trim().is_empty() => {
-            let pb = PathBuf::from(p);
-            fs::canonicalize(&pb).unwrap_or(pb)
+            let raw = PathBuf::from(p.trim());
+            let candidate = if raw.is_absolute() {
+                raw
+            } else {
+                base.join(raw)
+            };
+            let canon = fs::canonicalize(&candidate).map_err(|e| {
+                SmcError::Policy(format!(
+                    "invalid workspace path '{}': {e}",
+                    candidate.display()
+                ))
+            })?;
+            if !canon.starts_with(&base) {
+                return Err(SmcError::Policy(format!(
+                    "SMC-BLOCKED: workspace '{}' escapes MCP server root '{}'",
+                    canon.display(),
+                    base.display()
+                )));
+            }
+            Ok(canon)
         }
-        _ => default_ws.to_path_buf(),
+        _ => Ok(base),
     }
+}
+
+fn resolve_audit_file(file: &str, default_ws: &Path) -> Result<PathBuf> {
+    let base = fs::canonicalize(default_ws).unwrap_or_else(|_| default_ws.to_path_buf());
+    let raw = PathBuf::from(file.trim());
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    };
+    let canon = fs::canonicalize(&candidate).map_err(|e| {
+        SmcError::Policy(format!(
+            "audit receipt '{}' not accessible: {e}",
+            candidate.display()
+        ))
+    })?;
+    let in_ws = canon.starts_with(&base);
+    let in_smc_dir = SmcPaths::discover()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p.config_dir).ok())
+        .map(|cfg| canon.starts_with(&cfg))
+        .unwrap_or(false);
+    if !in_ws && !in_smc_dir {
+        return Err(SmcError::Policy(format!(
+            "SMC-BLOCKED: audit receipt '{}' must be inside workspace '{}' or SMC config directory",
+            canon.display(),
+            base.display()
+        )));
+    }
+    Ok(canon)
 }
 
 fn load_ws_policy(ws: &Path) -> Result<(CagePolicy, bool)> {
@@ -324,7 +373,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
             }))
         }
         "cage_policy_summary" => {
-            let ws = resolve_ws(args, default_ws);
+            let ws = resolve_ws(args, default_ws)?;
             let (policy, from_file) = load_ws_policy(&ws)?;
             Ok(json!({
                 "workspace": ws,
@@ -360,7 +409,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
             }))
         }
         "cage_snapshot" => {
-            let ws = resolve_ws(args, default_ws);
+            let ws = resolve_ws(args, default_ws)?;
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
@@ -375,7 +424,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
             }))
         }
         "cage_snapshots_list" => {
-            let ws = resolve_ws(args, default_ws);
+            let ws = resolve_ws(args, default_ws)?;
             let store = TimeTravelStore::open(&ws)?;
             let manifests = store.list_manifests()?;
             let items: Vec<Value> = manifests
@@ -395,7 +444,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
             }))
         }
         "cage_diff" => {
-            let ws = resolve_ws(args, default_ws);
+            let ws = resolve_ws(args, default_ws)?;
             let store = TimeTravelStore::open(&ws)?;
             let id = match args.get("step_id").and_then(Value::as_str) {
                 Some(s) if !s.trim().is_empty() => SnapshotId(s.to_string()),
@@ -430,7 +479,8 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
                 .get("file")
                 .and_then(Value::as_str)
                 .ok_or_else(|| SmcError::Policy("missing required argument 'file'".into()))?;
-            let receipt = AuditReceipt::load(Path::new(file))?;
+            let safe_file = resolve_audit_file(file, default_ws)?;
+            let receipt = AuditReceipt::load(&safe_file)?;
             let report = receipt.verify()?;
             Ok(json!({
                 "verified": true,
@@ -457,7 +507,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path) -> Result<Value> {
                 .ok_or_else(|| {
                     SmcError::Policy("missing required argument 'output_tokens'".into())
                 })?;
-            let ws = resolve_ws(args, default_ws);
+            let ws = resolve_ws(args, default_ws)?;
             let (policy, _) = load_ws_policy(&ws)?;
             let mut gov = SessionGovernor::new(policy.governor);
             let stats = gov.record_llm_usage(model, input_tokens, output_tokens)?;

@@ -22,10 +22,17 @@ const SENSITIVE_FRAGMENTS: &[&str] = &[
     ".aws_canary_credentials",
 ];
 
-/// Catastrophic shell command patterns blocked unconditionally by `PreToolUse`.
+/// Catastrophic shell command patterns blocked unconditionally by `PreToolUse` (matched against whitespace-normalized command).
 const DESTRUCTIVE_PATTERNS: &[&str] = &[
     "rm -rf /",
+    "rm -fr /",
+    "rm -r -f /",
+    "rm -f -r /",
+    "rm --recursive --force /",
+    "rm --force --recursive /",
     "rm -rf ~",
+    "rm -fr ~",
+    "rm -rf $home",
     "mkfs.",
     "dd if=/dev/zero of=/dev/",
     ":(){ :|:& };:",
@@ -58,11 +65,25 @@ pub fn evaluate_pre_tool_payload(raw_stdin: &str) -> Option<Value> {
         .and_then(Value::as_str)
         .unwrap_or("");
     let tool_input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
-    let cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = match payload.get("cwd").and_then(Value::as_str) {
+        Some(raw_cwd) if !raw_cwd.trim().is_empty() => {
+            let candidate = PathBuf::from(raw_cwd.trim());
+            // Only accept payload `cwd` if it exists and stays inside `proc_cwd`, or if `proc_cwd` has no `cage.toml`
+            let proc_has_policy = proc_cwd.join("cage.toml").exists();
+            if proc_has_policy {
+                let canon_proc =
+                    std::fs::canonicalize(&proc_cwd).unwrap_or_else(|_| proc_cwd.clone());
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon_cand) if canon_cand.starts_with(&canon_proc) => canon_cand,
+                    _ => proc_cwd.clone(),
+                }
+            } else {
+                candidate
+            }
+        }
+        _ => proc_cwd,
+    };
 
     let is_shell =
         tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("powershell");
@@ -71,21 +92,32 @@ pub fn evaluate_pre_tool_payload(raw_stdin: &str) -> Option<Value> {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Read"
     );
 
-    // Extract ONLY the relevant security-sensitive field (never scan file content strings on Edit/Write!)
+    // Extract ONLY the relevant security-sensitive fields (including notebook_path & MultiEdit edits[*])
     let target_text_lower = if is_file_edit {
-        tool_input
-            .get("file_path")
-            .or_else(|| tool_input.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase()
+        let mut paths = Vec::new();
+        for key in ["file_path", "path", "notebook_path", "target_file"] {
+            if let Some(s) = tool_input.get(key).and_then(Value::as_str) {
+                paths.push(s.to_ascii_lowercase());
+            }
+        }
+        if let Some(edits) = tool_input.get("edits").and_then(Value::as_array) {
+            for item in edits {
+                for key in ["file_path", "path", "notebook_path"] {
+                    if let Some(s) = item.get(key).and_then(Value::as_str) {
+                        paths.push(s.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        paths.join("\n")
     } else if is_shell {
-        tool_input
+        let raw_cmd = tool_input
             .get("command")
             .or_else(|| tool_input.get("cmd"))
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| tool_input.to_string().to_ascii_lowercase())
+            .unwrap_or_else(|| tool_input.to_string().to_ascii_lowercase());
+        raw_cmd.split_whitespace().collect::<Vec<_>>().join(" ")
     } else {
         String::new()
     };

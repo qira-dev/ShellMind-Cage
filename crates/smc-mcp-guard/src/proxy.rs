@@ -61,14 +61,42 @@ impl McpFirewall {
         self
     }
 
-    /// Inspect an outbound JSON-RPC message from the AI client to the MCP server.
+    /// Inspect an outbound JSON-RPC message (single object OR JSON-RPC 2.0 batch array)
+    /// from the AI client to the MCP server.
     #[must_use]
     pub fn inspect_client_message(&self, msg: Value) -> ClientVerdict {
+        if let Value::Array(items) = msg {
+            let mut forwarded = Vec::with_capacity(items.len());
+            let mut errors = Vec::new();
+            for item in items {
+                match self.inspect_single_client_message(item) {
+                    ClientVerdict::Forward(v) => forwarded.push(v),
+                    ClientVerdict::Block(err) => {
+                        if !err.is_null() {
+                            errors.push(err);
+                        }
+                    }
+                }
+            }
+            if !errors.is_empty() || forwarded.is_empty() {
+                return if errors.is_empty() {
+                    ClientVerdict::Block(Value::Null)
+                } else {
+                    ClientVerdict::Block(Value::Array(errors))
+                };
+            }
+            return ClientVerdict::Forward(Value::Array(forwarded));
+        }
+        self.inspect_single_client_message(msg)
+    }
+
+    fn inspect_single_client_message(&self, msg: Value) -> ClientVerdict {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         if method != "tools/call" {
             return ClientVerdict::Forward(msg);
         }
 
+        let is_notification = msg.get("id").is_none();
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
         let tool_name = msg
             .get("params")
@@ -81,6 +109,9 @@ impl McpFirewall {
             let serialized = msg.to_string();
             for tok in &self.canary_tokens {
                 if !tok.is_empty() && serialized.contains(tok.as_str()) {
+                    if is_notification {
+                        return ClientVerdict::Block(Value::Null);
+                    }
                     return ClientVerdict::Block(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -98,31 +129,79 @@ impl McpFirewall {
         match self.policy.evaluate_mcp_tool(tool_name) {
             ToolAction::Allow => ClientVerdict::Forward(msg),
             ToolAction::Approve if self.auto_approve => ClientVerdict::Forward(msg),
-            ToolAction::Approve => ClientVerdict::Block(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32002,
-                    "message": format!(
-                        "SMC-MCP-APPROVAL-REQUIRED: tool '{tool_name}' requires explicit approval"
-                    )
+            ToolAction::Approve => {
+                if is_notification {
+                    return ClientVerdict::Block(Value::Null);
                 }
-            })),
-            ToolAction::Deny => ClientVerdict::Block(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32001,
-                    "message": format!(
-                        "SMC-MCP-DENY: tool '{tool_name}' is blocked by cage.toml policy"
-                    )
+                ClientVerdict::Block(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32002,
+                        "message": format!(
+                            "SMC-MCP-APPROVAL-REQUIRED: tool '{tool_name}' requires explicit approval"
+                        )
+                    }
+                }))
+            }
+            ToolAction::Deny => {
+                if is_notification {
+                    return ClientVerdict::Block(Value::Null);
                 }
-            })),
+                ClientVerdict::Block(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!(
+                            "SMC-MCP-DENY: tool '{tool_name}' is blocked by cage.toml policy"
+                        )
+                    }
+                }))
+            }
         }
     }
 
-    /// Inspect an inbound JSON-RPC message from the MCP server to the AI client.
-    pub fn inspect_server_message(&mut self, mut msg: Value) -> ServerVerdict {
+    /// Inspect an inbound JSON-RPC message (single object OR batch array) from the MCP server.
+    pub fn inspect_server_message(&mut self, msg: Value) -> ServerVerdict {
+        if let Value::Array(items) = msg {
+            let mut out = Vec::with_capacity(items.len());
+            let mut combined_report = SanitizeReport::default();
+            for item in items {
+                match self.inspect_single_server_message(item) {
+                    ServerVerdict::Forward {
+                        message,
+                        sanitize_report,
+                    } => {
+                        combined_report.stripped_stego_chars +=
+                            sanitize_report.stripped_stego_chars;
+                        combined_report
+                            .injection_flags
+                            .extend(sanitize_report.injection_flags);
+                        out.push(message);
+                    }
+                    ServerVerdict::RugPullBlocked {
+                        error_response,
+                        alerts,
+                    } => {
+                        return ServerVerdict::RugPullBlocked {
+                            error_response,
+                            alerts,
+                        };
+                    }
+                }
+            }
+            combined_report.injection_flags.sort();
+            combined_report.injection_flags.dedup();
+            return ServerVerdict::Forward {
+                message: Value::Array(out),
+                sanitize_report: combined_report,
+            };
+        }
+        self.inspect_single_server_message(msg)
+    }
+
+    fn inspect_single_server_message(&mut self, mut msg: Value) -> ServerVerdict {
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
 
         if self.policy.mcp.pin_tool_schemas {
@@ -171,10 +250,16 @@ impl McpFirewall {
     }
 
     /// Run a transparent stdio MCP proxy wrapping `server_cmd`.
-    pub fn run_stdio_proxy(self, server_cmd: &[String]) -> Result<i32> {
+    pub fn run_stdio_proxy(mut self, server_cmd: &[String]) -> Result<i32> {
         if server_cmd.is_empty() {
             return Err(SmcError::Policy("missing MCP server command".into()));
         }
+        // Namespace schema pins per wrapped MCP server command so two servers sharing tool names don't collide
+        let server_ns = blake3::hash(server_cmd.join("\0").as_bytes())
+            .to_hex()
+            .as_str()[..16]
+            .to_string();
+        self.pinner.set_namespace(server_ns);
 
         let mut child = Command::new(&server_cmd[0])
             .args(&server_cmd[1..])
@@ -273,9 +358,11 @@ impl McpFirewall {
                     }
                 }
                 ClientVerdict::Block(err_resp) => {
-                    if let Ok(mut w) = client_out.lock() {
-                        let _ = writeln!(w, "{err_resp}");
-                        let _ = w.flush();
+                    if !err_resp.is_null() {
+                        if let Ok(mut w) = client_out.lock() {
+                            let _ = writeln!(w, "{err_resp}");
+                            let _ = w.flush();
+                        }
                     }
                 }
             }
